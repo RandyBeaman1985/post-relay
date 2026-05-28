@@ -106,6 +106,28 @@ class GuidedDraftPackageRecord:
 
 
 @dataclass(frozen=True)
+class CaptionGenerationRecord:
+    id: int
+    post_id: int
+    generated_at: str
+    model: str
+    prompt_hash: str
+    input_tokens: int
+    output_tokens: int
+    cached_input_tokens: int
+    latency_ms: int
+    cost_usd: float
+    status: str
+    error_message: Optional[str]
+    rationale: Optional[str]
+    option_1: Optional[str]
+    option_2: Optional[str]
+    option_3: Optional[str]
+    selected_option: Optional[int]
+    acceptance_id: Optional[int]
+
+
+@dataclass(frozen=True)
 class PublishAttemptRecord:
     id: int
     draft_id: int
@@ -840,6 +862,121 @@ def get_guided_draft_package_by_id(connection, package_id: int) -> Optional[Guid
     if row is None:
         return None
     return _guided_draft_package_from_row(row)
+
+
+def create_caption_generation(
+    connection,
+    *,
+    post_id: int,
+    model: str,
+    prompt_hash: str,
+    input_tokens: int,
+    output_tokens: int,
+    cached_input_tokens: int = 0,
+    latency_ms: int = 0,
+    cost_usd: float = 0.0,
+    status: str,
+    error_message: Optional[str] = None,
+    rationale: Optional[str] = None,
+    options: Sequence[str] = (),
+) -> CaptionGenerationRecord:
+    padded_options = list(options)[:3] + [None] * (3 - min(len(options), 3))
+    cursor = connection.execute(
+        """
+        insert into caption_generations (
+            post_id, model, prompt_hash, input_tokens, output_tokens,
+            cached_input_tokens, latency_ms, cost_usd, status, error_message,
+            rationale, option_1, option_2, option_3
+        ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            post_id,
+            model,
+            prompt_hash,
+            input_tokens,
+            output_tokens,
+            cached_input_tokens,
+            latency_ms,
+            cost_usd,
+            status,
+            error_message,
+            rationale,
+            padded_options[0],
+            padded_options[1],
+            padded_options[2],
+        ),
+    )
+    return get_caption_generation(connection, int(cursor.lastrowid))
+
+
+def get_caption_generation(connection, generation_id: int) -> Optional[CaptionGenerationRecord]:
+    row = connection.execute(
+        """
+        select id, post_id, generated_at, model, prompt_hash, input_tokens,
+               output_tokens, cached_input_tokens, latency_ms, cost_usd,
+               status, error_message, rationale, option_1, option_2, option_3,
+               selected_option, acceptance_id
+        from caption_generations
+        where id = ?
+        """,
+        (generation_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    return _caption_generation_from_row(row)
+
+
+def list_caption_generations(
+    connection,
+    *,
+    post_id: Optional[int] = None,
+) -> list[CaptionGenerationRecord]:
+    where_clause = "where post_id = ?" if post_id is not None else ""
+    params: tuple[object, ...] = (post_id,) if post_id is not None else ()
+    rows = connection.execute(
+        f"""
+        select id, post_id, generated_at, model, prompt_hash, input_tokens,
+               output_tokens, cached_input_tokens, latency_ms, cost_usd,
+               status, error_message, rationale, option_1, option_2, option_3,
+               selected_option, acceptance_id
+        from caption_generations
+        {where_clause}
+        order by generated_at desc, id desc
+        """,
+        params,
+    ).fetchall()
+    return [_caption_generation_from_row(row) for row in rows]
+
+
+def mark_caption_generation_selected(
+    connection,
+    *,
+    generation_id: int,
+    selected_option: int,
+    acceptance_id: Optional[int],
+) -> Optional[CaptionGenerationRecord]:
+    connection.execute(
+        """
+        update caption_generations
+        set selected_option = ?,
+            acceptance_id = ?
+        where id = ?
+        """,
+        (selected_option, acceptance_id, generation_id),
+    )
+    return get_caption_generation(connection, generation_id)
+
+
+def sum_caption_generation_cost_today(connection) -> float:
+    row = connection.execute(
+        """
+        select coalesce(sum(cost_usd), 0)
+        from caption_generations
+        where status = 'success' and date(generated_at) = date('now')
+        """
+    ).fetchone()
+    return float(row[0] or 0)
+
 
 def create_approval_record(
     connection,
@@ -1759,6 +1896,29 @@ def _r2_staged_object_from_row(row) -> R2StagedObjectRecord:
         staged_at=row[8],
         deleted_at=row[9],
         cleanup_reason=row[10],
+    )
+
+
+def _caption_generation_from_row(row) -> CaptionGenerationRecord:
+    return CaptionGenerationRecord(
+        id=int(row[0]),
+        post_id=int(row[1]),
+        generated_at=row[2],
+        model=row[3],
+        prompt_hash=row[4],
+        input_tokens=int(row[5]),
+        output_tokens=int(row[6]),
+        cached_input_tokens=int(row[7]),
+        latency_ms=int(row[8]),
+        cost_usd=float(row[9]),
+        status=row[10],
+        error_message=row[11],
+        rationale=row[12],
+        option_1=row[13],
+        option_2=row[14],
+        option_3=row[15],
+        selected_option=int(row[16]) if row[16] is not None else None,
+        acceptance_id=int(row[17]) if row[17] is not None else None,
     )
 
 

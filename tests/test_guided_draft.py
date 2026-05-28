@@ -12,12 +12,16 @@ from post_relay.drafts import create_draft_from_candidate
 from post_relay.guided_draft import accept_guided_draft_package, build_guided_draft_package
 from post_relay.indexer import index_photo_sources
 from post_relay.repository import (
+    create_publish_attempt,
     get_draft,
     get_guided_draft_package,
+    list_caption_generations,
     list_candidate_groups,
     update_draft_content,
+    upsert_published_post_snapshot,
     upsert_guided_draft_package,
 )
+from post_relay.user_goals import upsert_active_user_goal
 
 runner = CliRunner()
 
@@ -202,3 +206,193 @@ photo_sources:
     assert accept_result.exit_code == 0
     assert "Accepted guided post package for post #1" in accept_result.output
     assert "Caption:" in accept_result.output
+
+
+class FakeCaptionClient:
+    def __init__(self):
+        self.requests = []
+
+    def generate(self, request):
+        self.requests.append(request)
+        return {
+            "options": [
+                "First light over the alley, saved for the walk back.",
+                "A quiet corner of Seoul that earns a second look.",
+                "Night market details worth slowing down for.",
+            ],
+            "rationale": "Uses prior captions and the active goal to keep the hook specific.",
+            "input_tokens": 120,
+            "output_tokens": 80,
+            "cached_input_tokens": 90,
+            "model": request.model,
+        }
+
+
+def test_llm_guided_draft_uses_voice_history_goal_and_audits_generation(tmp_path: Path):
+    connection, draft = _build_fixture_draft(tmp_path)
+    attempt = create_publish_attempt(
+        connection,
+        draft_id=draft.id,
+        post_type="carousel",
+        image_url=None,
+        caption="Save this walk for the hour when Seoul starts glowing.",
+        status="published",
+        published_media_id="media-1",
+        image_urls=["https://example.test/1.jpg"],
+    )
+    upsert_published_post_snapshot(
+        connection,
+        draft_id=draft.id,
+        publish_attempt_id=attempt.id,
+        published_media_id="media-1",
+        post_type="carousel",
+        final_caption="Save this walk for the hour when Seoul starts glowing.",
+        media_urls=["https://example.test/1.jpg"],
+        media_dimensions=[{"width": 1080, "height": 1350}],
+        scheduled_for=None,
+        actual_published_at="2026-05-01T09:00:00Z",
+    )
+    upsert_active_user_goal(
+        connection,
+        title="Travel north star",
+        goal_statement="Grow with saveable city-guide carousels.",
+        target_audience="Travelers planning city walks.",
+        content_pillars=["city guides"],
+        success_metrics=["saves"],
+    )
+    client = FakeCaptionClient()
+
+    package = build_guided_draft_package(
+        connection,
+        draft.id,
+        location_text="Seoul, South Korea",
+        story_angle="night market alleys",
+        engine="llm",
+        model="sonnet",
+        max_chars=120,
+        llm_client=client,
+    )
+
+    generations = list_caption_generations(connection, post_id=draft.id)
+    assert package.caption_options == [
+        "First light over the alley, saved for the walk back.",
+        "A quiet corner of Seoul that earns a second look.",
+        "Night market details worth slowing down for.",
+    ]
+    assert package.growth_rationale == "Uses prior captions and the active goal to keep the hook specific."
+    assert "Save this walk" in client.requests[0].voice_examples[0]
+    assert "Grow with saveable" in client.requests[0].goal_brief
+    assert len(generations) == 1
+    assert generations[0].status == "success"
+    assert generations[0].cached_input_tokens == 90
+    assert generations[0].prompt_hash
+
+
+def test_llm_caption_validation_filters_url_mentions_and_hashtags(tmp_path: Path):
+    connection, draft = _build_fixture_draft(tmp_path)
+
+    class InvalidThenValidClient:
+        def generate(self, request):
+            return {
+                "options": [
+                    "Read more at https://example.test",
+                    "Meet me with @unknown in Seoul",
+                    "A clean caption without risky metadata.",
+                ],
+                "rationale": "Filtered unsafe caption bodies.",
+                "input_tokens": 30,
+                "output_tokens": 20,
+                "cached_input_tokens": 0,
+                "model": request.model,
+            }
+
+    package = build_guided_draft_package(
+        connection,
+        draft.id,
+        story_angle="market details",
+        engine="llm",
+        llm_client=InvalidThenValidClient(),
+    )
+
+    generations = list_caption_generations(connection, post_id=draft.id)
+    assert package.caption_options == ["A clean caption without risky metadata."]
+    assert generations[0].status == "success"
+    assert generations[0].option_1 == "A clean caption without risky metadata."
+
+
+def test_llm_missing_api_key_falls_back_and_records_api_error(tmp_path: Path, monkeypatch):
+    connection, draft = _build_fixture_draft(tmp_path)
+    monkeypatch.delenv("POST_RELAY_ANTHROPIC_API_KEY", raising=False)
+
+    package = build_guided_draft_package(
+        connection,
+        draft.id,
+        story_angle="food walk",
+        engine="llm",
+    )
+
+    generations = list_caption_generations(connection, post_id=draft.id)
+    assert package.caption_options[0].startswith("Hidden in plain sight")
+    assert generations[0].status == "api_error"
+    assert "API key missing" in generations[0].error_message
+
+
+def test_llm_daily_cost_cap_refuses_generation_with_exit_code_three(tmp_path: Path, monkeypatch):
+    db_path = tmp_path / "post_relay.sqlite"
+    connection, draft = _build_fixture_draft(tmp_path)
+    connection.close()
+    monkeypatch.setenv("POST_RELAY_ANTHROPIC_API_KEY", "test-key")
+    monkeypatch.setenv("POST_RELAY_LLM_DAILY_USD_CAP", "0")
+
+    result = runner.invoke(
+        app,
+        [
+            "drafts",
+            "guided-package-plan",
+            "--post-id",
+            str(draft.id),
+            "--engine",
+            "llm",
+            "--db",
+            str(db_path),
+        ],
+    )
+
+    assert result.exit_code == 3
+    assert "Daily LLM cost cap reached" in result.output
+
+
+def test_cli_caption_history_and_llm_cost_summary(tmp_path: Path):
+    connection, draft = _build_fixture_draft(tmp_path)
+    from post_relay.caption_generation import record_caption_generation
+
+    record_caption_generation(
+        connection,
+        post_id=draft.id,
+        model="claude-sonnet-4-6",
+        prompt_hash="abc123",
+        input_tokens=10,
+        output_tokens=5,
+        cached_input_tokens=2,
+        latency_ms=15,
+        cost_usd=0.001,
+        status="success",
+        error_message=None,
+        rationale="Good fit.",
+        options=["One", "Two", "Three"],
+    )
+    connection.commit()
+
+    db_path = tmp_path / "post_relay.sqlite"
+    history_result = runner.invoke(
+        app,
+        ["drafts", "caption-history", "--post-id", str(draft.id), "--db", str(db_path)],
+    )
+    cost_result = runner.invoke(app, ["analytics", "llm-cost-summary", "--db", str(db_path)])
+
+    assert history_result.exit_code == 0
+    assert "Caption generation history for post" in history_result.output
+    assert "abc123" in history_result.output
+    assert cost_result.exit_code == 0
+    assert "LLM cost summary" in cost_result.output
+    assert "$0.0010" in cost_result.output

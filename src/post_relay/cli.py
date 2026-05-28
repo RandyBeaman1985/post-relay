@@ -39,6 +39,7 @@ from post_relay.analytics_feedback import (
     render_published_post_snapshot,
 )
 from post_relay.candidates import build_candidate_groups
+from post_relay.caption_generation import render_caption_generation_history, render_llm_cost_summary
 from post_relay.config import load_config
 from post_relay.context_questions import (
     DraftNotFound as ContextDraftNotFound,
@@ -83,6 +84,7 @@ from post_relay.discord_selection import (
 )
 from post_relay.guided_draft import (
     DraftNotFound as GuidedDraftNotFound,
+    GuidedDraftCostCapExceeded,
     InvalidGuidedDraftPackage,
     accept_guided_draft_package,
     build_guided_draft_package,
@@ -157,6 +159,7 @@ from post_relay.repository import (
     get_library_stats,
     list_active_approvals,
     list_candidate_groups,
+    list_caption_generations,
     list_context_questions,
     list_drafts,
     list_post_opportunities,
@@ -425,6 +428,16 @@ def recommendations_caption_style(
     connection = connect_db(db)
     initialize_db(connection)
     typer.echo(render_caption_style_recommendations(connection, post_id=post_id))
+
+
+@analytics_app.command("llm-cost-summary")
+def analytics_llm_cost_summary(
+    db: Path = typer.Option(DEFAULT_DB_PATH, "--db", help="SQLite database path."),
+) -> None:
+    """Summarize local LLM caption generation cost audit rows."""
+    connection = connect_db(db)
+    initialize_db(connection)
+    typer.echo(render_llm_cost_summary(list_caption_generations(connection)))
 
 
 @db_app.command("init")
@@ -1948,6 +1961,10 @@ def drafts_publish_exports_render(
 @drafts_app.command("guided-package-plan")
 def drafts_guided_package_plan(
     draft_id: int = typer.Option(..., "--post-id", "--draft-id", help="Post id (legacy --draft-id alias)."),
+    engine: str = typer.Option("auto", "--engine", help="Caption engine: auto, rule_based, or llm."),
+    model: Optional[str] = typer.Option(None, "--model", help="LLM model alias/name: sonnet, opus, haiku, or a full model id."),
+    style: Optional[str] = typer.Option(None, "--style", help="One-off caption style override."),
+    max_chars: int = typer.Option(300, "--max-chars", help="Maximum characters per caption option."),
     location_text: Optional[str] = typer.Option(None, "--location", help="Confirmed location/place text."),
     story_angle: Optional[str] = typer.Option(None, "--story-angle", help="Story or memory to center."),
     mood: Optional[str] = typer.Option(None, "--mood", help="Caption tone or mood."),
@@ -1968,16 +1985,37 @@ def drafts_guided_package_plan(
             audience_hook=audience_hook,
             include=include,
             avoid=avoid,
+            engine=engine,
+            model=model,
+            style=style,
+            max_chars=max_chars,
         )
-    except GuidedDraftNotFound as exc:
+    except GuidedDraftCostCapExceeded as exc:
+        typer.echo(str(exc))
+        raise typer.Exit(code=3) from exc
+    except (GuidedDraftNotFound, InvalidGuidedDraftPackage) as exc:
         raise typer.BadParameter(str(exc)) from exc
     typer.echo(package.to_text())
+
+
+@drafts_app.command("caption-history")
+def drafts_caption_history(
+    draft_id: int = typer.Option(..., "--post-id", "--draft-id", help="Post id (legacy --draft-id alias)."),
+    db_path: Path = typer.Option(DEFAULT_DB_PATH, "--db", help="SQLite database path."),
+) -> None:
+    connection = connect_db(db_path)
+    initialize_db(connection)
+    typer.echo(render_caption_generation_history(list_caption_generations(connection, post_id=draft_id), post_id=draft_id))
 
 
 @drafts_app.command("guided-package-accept")
 def drafts_guided_package_accept(
     draft_id: int = typer.Option(..., "--post-id", "--draft-id", help="Post id (legacy --draft-id alias)."),
     caption_index: int = typer.Option(1, "--caption-index", help="Generated caption option to accept."),
+    engine: str = typer.Option("auto", "--engine", help="Caption engine: auto, rule_based, or llm."),
+    model: Optional[str] = typer.Option(None, "--model", help="LLM model alias/name: sonnet, opus, haiku, or a full model id."),
+    style: Optional[str] = typer.Option(None, "--style", help="One-off caption style override."),
+    max_chars: int = typer.Option(300, "--max-chars", help="Maximum characters per caption option."),
     location_text: Optional[str] = typer.Option(None, "--location", help="Confirmed location/place text."),
     story_angle: Optional[str] = typer.Option(None, "--story-angle", help="Story or memory to center."),
     mood: Optional[str] = typer.Option(None, "--mood", help="Caption tone or mood."),
@@ -1998,8 +2036,15 @@ def drafts_guided_package_accept(
             audience_hook=audience_hook,
             include=include,
             avoid=avoid,
+            engine=engine,
+            model=model,
+            style=style,
+            max_chars=max_chars,
         )
         accepted = accept_guided_draft_package(connection, package, caption_index=caption_index)
+    except GuidedDraftCostCapExceeded as exc:
+        typer.echo(str(exc))
+        raise typer.Exit(code=3) from exc
     except (GuidedDraftNotFound, InvalidGuidedDraftPackage) as exc:
         raise typer.BadParameter(str(exc)) from exc
     typer.echo(accepted.to_text())

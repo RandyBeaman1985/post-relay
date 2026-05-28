@@ -230,6 +230,14 @@ Common local commands:
 .venv/bin/post-relay drafts approve-publish --post-id 1 --approved-by YOUR_NAME --notes "Final approval" --db data/post_relay.sqlite
 ```
 
+LLM caption generation is optional. When `POST_RELAY_ANTHROPIC_API_KEY` is set, `drafts guided-package-plan` defaults to the LLM engine; otherwise it keeps the existing rule-based caption fallback. LLM generations are audited locally and still require explicit guided-package acceptance:
+
+```bash
+.venv/bin/post-relay drafts guided-package-plan --post-id 1 --engine llm --model sonnet --style "more vivid sensory details" --max-chars 280 --db data/post_relay.sqlite
+.venv/bin/post-relay drafts caption-history --post-id 1 --db data/post_relay.sqlite
+.venv/bin/post-relay analytics llm-cost-summary --db data/post_relay.sqlite
+```
+
 Final publish preview and scheduled publish preflight from staged R2 media:
 
 ```bash

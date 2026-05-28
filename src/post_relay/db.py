@@ -168,6 +168,37 @@ SCHEMA_STATEMENTS = [
     )
     """,
     """
+    create table if not exists caption_generations (
+        id integer primary key,
+        post_id integer not null,
+        generated_at text not null default current_timestamp,
+        model text not null,
+        prompt_hash text not null,
+        input_tokens integer not null,
+        output_tokens integer not null,
+        cached_input_tokens integer not null default 0,
+        latency_ms integer not null,
+        cost_usd real not null,
+        status text not null check (status in ('success', 'api_error', 'validation_failed', 'cost_capped')),
+        error_message text,
+        rationale text,
+        option_1 text,
+        option_2 text,
+        option_3 text,
+        selected_option integer,
+        acceptance_id integer,
+        foreign key(post_id) references drafts(id)
+    )
+    """,
+    """
+    create index if not exists idx_caption_gen_post
+    on caption_generations(post_id)
+    """,
+    """
+    create index if not exists idx_caption_gen_hash
+    on caption_generations(prompt_hash)
+    """,
+    """
     create table if not exists conversation_threads (
         id integer primary key,
         draft_id integer,
@@ -366,6 +397,9 @@ def initialize_db(connection: sqlite3.Connection) -> None:
     _ensure_column(connection, "r2_staged_objects", "deleted_at", "text")
     _ensure_column(connection, "r2_staged_objects", "cleanup_reason", "text")
     _ensure_column(connection, "draft_location_tags", "skip_reason", "text")
+    _ensure_column(connection, "caption_generations", "cached_input_tokens", "integer not null default 0")
+    _ensure_column(connection, "caption_generations", "selected_option", "integer")
+    _ensure_column(connection, "caption_generations", "acceptance_id", "integer")
     connection.commit()
 
 
