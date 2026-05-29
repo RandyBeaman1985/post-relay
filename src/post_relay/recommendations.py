@@ -3,16 +3,34 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, time, timedelta
 import json
+import math
 import re
 from pathlib import Path
 from typing import Optional
 
 from post_relay.user_goals import get_active_user_goal
+from post_relay.vision import build_candidate_vision_stats
 
 
 NO_MUTATION_STATEMENT = (
     "No Discord, R2, or Meta network calls were made. No posts, approvals, "
     "schedules, opportunities, publish attempts, or analytics rows were mutated."
+)
+
+DEFAULT_RECOMMENDATION_TARGET_METRIC = "saves_plus_shares"
+DEFAULT_RECOMMENDATION_HALF_LIFE_DAYS = 90
+DEFAULT_RECOMMENDATION_MIN_TOTAL_SAMPLES = 10
+DEFAULT_RECOMMENDATION_CONFIDENCE_THRESHOLD = 10
+_WEIGHT_SCORE_SCALE = 8
+_WEIGHT_STALE_AFTER_DAYS = 30
+_RECOMMENDATION_SIGNALS = (
+    "post_type",
+    "hour_of_day",
+    "day_of_week",
+    "hashtag_count_bucket",
+    "caption_length_bucket",
+    "has_location_tag",
+    "lead_photo_orientation",
 )
 
 
@@ -106,6 +124,43 @@ class CaptionStyleRecommendationPlan:
     mutation_statement: str = NO_MUTATION_STATEMENT
 
 
+@dataclass(frozen=True)
+class RecommendationWeightRecord:
+    signal: str
+    bucket: str
+    weight: float
+    confidence: float
+    sample_size: int
+    target_metric: str
+    computed_at: str
+    is_override: bool
+    overridden_by: Optional[str]
+    notes: Optional[str]
+
+
+@dataclass(frozen=True)
+class RecommendationWeightRetrainResult:
+    requested_target_metric: str
+    applied_target_metric: str
+    total_samples: int
+    half_life_days: int
+    min_total_samples: int
+    confidence_threshold_n: int
+    used_priors: bool
+    warnings: list[str]
+    weights: list[RecommendationWeightRecord]
+    mutation_statement: str = NO_MUTATION_STATEMENT
+
+
+@dataclass(frozen=True)
+class _PublishedSignalExample:
+    draft_id: int
+    published_at: datetime
+    recency_weight: float
+    target_value: float
+    buckets: dict[str, str]
+
+
 def build_signal_baseline(connection) -> SignalBaseline:
     goal = get_active_user_goal(connection)
     posts_by_status = _counts_by_value(connection, "drafts", "status")
@@ -171,10 +226,337 @@ def render_signal_baseline(connection) -> str:
     return "\n".join(lines)
 
 
-def build_candidate_rankings(connection, *, limit: int = 10, include_used: bool = False, user_key: str = "default") -> list[CandidateRanking]:
+def compute_recency_weight(*, age_days: float, half_life_days: int = DEFAULT_RECOMMENDATION_HALF_LIFE_DAYS) -> float:
+    if age_days <= 0:
+        return 1.0
+    if half_life_days <= 0:
+        return 1.0
+    return math.exp(-age_days / half_life_days)
+
+
+def list_recommendation_weights(
+    connection,
+    *,
+    signal: Optional[str] = None,
+    target_metric: Optional[str] = None,
+) -> list[RecommendationWeightRecord]:
+    where_clauses: list[str] = []
+    values: list[str] = []
+    if signal:
+        where_clauses.append("signal = ?")
+        values.append(_normalize_signal(signal))
+    if target_metric:
+        where_clauses.append("target_metric = ?")
+        values.append(_normalize_target_metric(target_metric))
+    where_sql = f"where {' and '.join(where_clauses)}" if where_clauses else ""
+    rows = connection.execute(
+        f"""
+        select signal,
+               bucket,
+               weight,
+               confidence,
+               sample_size,
+               target_metric,
+               computed_at,
+               is_override,
+               overridden_by,
+               notes
+        from recommendation_weights
+        {where_sql}
+        order by signal asc, bucket asc, target_metric asc
+        """,
+        values,
+    ).fetchall()
+    return [_recommendation_weight_from_row(row) for row in rows]
+
+
+def retrain_recommendation_weights(
+    connection,
+    *,
+    target_metric: str = DEFAULT_RECOMMENDATION_TARGET_METRIC,
+    half_life_days: int = DEFAULT_RECOMMENDATION_HALF_LIFE_DAYS,
+    min_total_samples: int = DEFAULT_RECOMMENDATION_MIN_TOTAL_SAMPLES,
+    confidence_threshold_n: int = DEFAULT_RECOMMENDATION_CONFIDENCE_THRESHOLD,
+    as_of: Optional[str] = None,
+) -> RecommendationWeightRetrainResult:
+    normalized_target_metric = _normalize_target_metric(target_metric)
+    warnings: list[str] = []
+    examples, applied_target_metric, fallback_warning = _load_published_signal_examples(
+        connection,
+        target_metric=normalized_target_metric,
+        half_life_days=half_life_days,
+        as_of=as_of,
+    )
+    if fallback_warning:
+        warnings.append(fallback_warning)
+    if len(examples) < min_total_samples:
+        warnings.append(
+            f"Total sample too small for learned weights ({len(examples)} < {min_total_samples}); falling back to deterministic priors."
+        )
+        connection.execute(
+            "delete from recommendation_weights where target_metric = ? and is_override = 0",
+            (normalized_target_metric,),
+        )
+        connection.commit()
+        return RecommendationWeightRetrainResult(
+            requested_target_metric=normalized_target_metric,
+            applied_target_metric=applied_target_metric,
+            total_samples=len(examples),
+            half_life_days=half_life_days,
+            min_total_samples=min_total_samples,
+            confidence_threshold_n=confidence_threshold_n,
+            used_priors=True,
+            warnings=warnings,
+            weights=list_recommendation_weights(connection, target_metric=normalized_target_metric),
+        )
+
+    overall_mean = _weighted_mean([(example.target_value, example.recency_weight) for example in examples])
+    overall_std = _weighted_std(
+        [(example.target_value, example.recency_weight) for example in examples],
+        mean=overall_mean,
+    )
+    if overall_std == 0:
+        overall_std = 1.0
+        warnings.append("Target metric variance is flat; learned weights are neutral.")
+
+    overrides = {
+        (record.signal, record.bucket): record
+        for record in list_recommendation_weights(connection, target_metric=normalized_target_metric)
+        if record.is_override
+    }
+    computed_rows: list[tuple[str, str, float, float, int, str, str, int, Optional[str], Optional[str]]] = []
+    computed_at = (_parse_iso_datetime(as_of) if as_of else datetime.now().astimezone()).isoformat(timespec="seconds")
+    for signal_name in _RECOMMENDATION_SIGNALS:
+        buckets_to_examples: dict[str, list[_PublishedSignalExample]] = {}
+        for example in examples:
+            bucket = example.buckets.get(signal_name)
+            if bucket is None:
+                continue
+            buckets_to_examples.setdefault(bucket, []).append(example)
+        if len(buckets_to_examples) <= 1:
+            warnings.append(f"Signal {signal_name} has insufficient variance; skipping learned weights.")
+            continue
+        for bucket, bucket_examples in buckets_to_examples.items():
+            bucket_mean = _weighted_mean(
+                [(example.target_value, example.recency_weight) for example in bucket_examples]
+            )
+            weight = _clip_weight((bucket_mean - overall_mean) / overall_std)
+            confidence = min(len(bucket_examples) / max(confidence_threshold_n, 1), 1.0)
+            if not math.isfinite(weight):
+                weight = 0.0
+            if (signal_name, bucket) in overrides:
+                continue
+            computed_rows.append(
+                (
+                    signal_name,
+                    bucket,
+                    weight,
+                    confidence,
+                    len(bucket_examples),
+                    normalized_target_metric,
+                    computed_at,
+                    0,
+                    None,
+                    None,
+                )
+            )
+
+    connection.execute(
+        "delete from recommendation_weights where target_metric = ? and is_override = 0",
+        (normalized_target_metric,),
+    )
+    for row in computed_rows:
+        connection.execute(
+            """
+            insert into recommendation_weights (
+                signal, bucket, weight, confidence, sample_size, target_metric,
+                computed_at, is_override, overridden_by, notes
+            ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            on conflict(signal, bucket, target_metric) do update set
+                weight = excluded.weight,
+                confidence = excluded.confidence,
+                sample_size = excluded.sample_size,
+                computed_at = excluded.computed_at,
+                is_override = excluded.is_override,
+                overridden_by = excluded.overridden_by,
+                notes = excluded.notes
+            """
+            ,
+            row,
+        )
+    connection.commit()
+    return RecommendationWeightRetrainResult(
+        requested_target_metric=normalized_target_metric,
+        applied_target_metric=applied_target_metric,
+        total_samples=len(examples),
+        half_life_days=half_life_days,
+        min_total_samples=min_total_samples,
+        confidence_threshold_n=confidence_threshold_n,
+        used_priors=False,
+        warnings=warnings,
+        weights=list_recommendation_weights(connection, target_metric=normalized_target_metric),
+    )
+
+
+def set_recommendation_weight_override(
+    connection,
+    *,
+    signal: str,
+    bucket: str,
+    weight: float,
+    note: str,
+    overridden_by: Optional[str] = None,
+    target_metric: str = DEFAULT_RECOMMENDATION_TARGET_METRIC,
+) -> RecommendationWeightRecord:
+    normalized_signal = _normalize_signal(signal)
+    normalized_bucket = _normalize_bucket(bucket)
+    normalized_target_metric = _normalize_target_metric(target_metric)
+    existing = {
+        (record.signal, record.bucket): record
+        for record in list_recommendation_weights(connection, target_metric=normalized_target_metric)
+    }.get((normalized_signal, normalized_bucket))
+    clipped_weight = _clip_weight(weight)
+    connection.execute(
+        """
+        insert into recommendation_weights (
+            signal, bucket, weight, confidence, sample_size, target_metric,
+            computed_at, is_override, overridden_by, notes
+        ) values (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+        on conflict(signal, bucket, target_metric) do update set
+            weight = excluded.weight,
+            confidence = excluded.confidence,
+            sample_size = excluded.sample_size,
+            computed_at = excluded.computed_at,
+            is_override = 1,
+            overridden_by = excluded.overridden_by,
+            notes = excluded.notes
+        """,
+        (
+            normalized_signal,
+            normalized_bucket,
+            clipped_weight,
+            existing.confidence if existing is not None else 1.0,
+            existing.sample_size if existing is not None else 0,
+            normalized_target_metric,
+            datetime.now().astimezone().isoformat(timespec="seconds"),
+            (overridden_by or "").strip() or None,
+            note.strip() or None,
+        ),
+    )
+    connection.commit()
+    return {
+        (record.signal, record.bucket): record
+        for record in list_recommendation_weights(connection, target_metric=normalized_target_metric)
+    }[(normalized_signal, normalized_bucket)]
+
+
+def clear_recommendation_weight_override(
+    connection,
+    *,
+    signal: str,
+    bucket: str,
+    target_metric: str = DEFAULT_RECOMMENDATION_TARGET_METRIC,
+    as_of: Optional[str] = None,
+) -> bool:
+    normalized_signal = _normalize_signal(signal)
+    normalized_bucket = _normalize_bucket(bucket)
+    normalized_target_metric = _normalize_target_metric(target_metric)
+    cursor = connection.execute(
+        """
+        delete from recommendation_weights
+        where signal = ? and bucket = ? and target_metric = ? and is_override = 1
+        """,
+        (normalized_signal, normalized_bucket, normalized_target_metric),
+    )
+    connection.commit()
+    if cursor.rowcount:
+        retrain_recommendation_weights(
+            connection,
+            target_metric=normalized_target_metric,
+            as_of=as_of,
+        )
+        return True
+    return False
+
+
+def render_recommendation_weight_retrain_result(result: RecommendationWeightRetrainResult) -> str:
+    lines = [
+        "Recommendation weights retrained",
+        f"Requested target metric: {result.requested_target_metric}",
+        f"Applied target metric: {result.applied_target_metric}",
+        f"Samples used: {result.total_samples}",
+        f"Half-life days: {result.half_life_days}",
+    ]
+    lines.append("Warnings:")
+    if result.warnings:
+        for warning in result.warnings:
+            lines.append(f"- {warning}")
+    else:
+        lines.append("- <none>")
+    lines.append("")
+    lines.append("Stored weights:")
+    if result.weights:
+        for record in result.weights:
+            override_label = " override" if record.is_override else ""
+            lines.append(
+                f"- {record.signal} {record.bucket}: weight {record.weight:.2f}, confidence {record.confidence:.2f}, n={record.sample_size}{override_label}"
+            )
+    else:
+        lines.append("- No learned weights stored; deterministic priors remain active.")
+    lines.append("")
+    lines.append(result.mutation_statement)
+    return "\n".join(lines)
+
+
+def render_recommendation_weights(
+    connection,
+    *,
+    signal: Optional[str] = None,
+    target_metric: str = DEFAULT_RECOMMENDATION_TARGET_METRIC,
+) -> str:
+    normalized_target_metric = _normalize_target_metric(target_metric)
+    weights = list_recommendation_weights(connection, signal=signal, target_metric=normalized_target_metric)
+    lines = ["Stored recommendation weights", f"Target metric: {normalized_target_metric}"]
+    if not weights:
+        lines.extend(
+            [
+                "",
+                "No learned weights stored; current recommendations fall back to deterministic priors.",
+                "",
+                NO_MUTATION_STATEMENT,
+            ]
+        )
+        return "\n".join(lines)
+    if _recommendation_weights_stale(weights):
+        lines.append("Stale weights warning: stored weights are older than 30 days; consider re-running recommendations retrain.")
+    lines.append("")
+    for record in weights:
+        override_label = " override" if record.is_override else ""
+        lines.append(
+            f"- {record.signal} {record.bucket}: weight {record.weight:.2f}, confidence {record.confidence:.2f}, n={record.sample_size}{override_label}"
+        )
+    lines.append("")
+    lines.append(NO_MUTATION_STATEMENT)
+    return "\n".join(lines)
+
+
+def build_candidate_rankings(
+    connection,
+    *,
+    limit: int = 10,
+    include_used: bool = False,
+    user_key: str = "default",
+    vision_enabled: bool = True,
+) -> list[CandidateRanking]:
     goal = get_active_user_goal(connection)
     goal_terms = _goal_terms(goal)
     analytics_sparse = _count(connection, "published_post_snapshots") < 3 or _count(connection, "media_insight_snapshots") < 3
+    candidate_vision_stats = build_candidate_vision_stats(connection) if vision_enabled else {}
+    learned_weights = {
+        (record.signal, record.bucket): record
+        for record in list_recommendation_weights(connection, target_metric=DEFAULT_RECOMMENDATION_TARGET_METRIC)
+    }
+    weights_stale = _recommendation_weights_stale(list(learned_weights.values()))
     rows = connection.execute(
         """
         select cg.id,
@@ -188,6 +570,8 @@ def build_candidate_rankings(connection, *, limit: int = 10, include_used: bool 
                sum(case when cgi.include_status = 'included' then 1 else 0 end) as included_media_count,
                sum(case when cgi.include_status = 'included' and p.width is not null and p.height is not null then 1 else 0 end) as dimensions_known_count,
                group_concat(case when cgi.include_status = 'included' then p.local_file_path end, '\n') as included_paths,
+               max(case when cgi.include_status = 'included' and (cgi.role = 'lead' or cgi.sort_order = 1) then p.width end) as lead_width,
+               max(case when cgi.include_status = 'included' and (cgi.role = 'lead' or cgi.sort_order = 1) then p.height end) as lead_height,
                sum(case when cgi.include_status = 'included' and umu.usage_status in ('posted', 'scheduled', 'queued', 'manually_excluded') then 1 else 0 end) as used_media_count
         from candidate_groups cg
         left join candidate_group_items cgi on cgi.group_id = cg.id
@@ -199,7 +583,18 @@ def build_candidate_rankings(connection, *, limit: int = 10, include_used: bool 
         """,
         ((user_key or "default").strip() or "default",),
     ).fetchall()
-    rankings = [_rank_candidate(row, goal_terms, analytics_sparse, include_used=include_used) for row in rows]
+    rankings = [
+        _rank_candidate(
+            row,
+            goal_terms,
+            analytics_sparse,
+            include_used=include_used,
+            vision_stats=candidate_vision_stats.get(int(row[0])),
+            learned_weights=learned_weights,
+            weights_stale=weights_stale,
+        )
+        for row in rows
+    ]
     rankings.sort(key=lambda ranking: (-ranking.score, ranking.candidate_id))
     return [
         CandidateRanking(
@@ -224,8 +619,21 @@ def build_candidate_rankings(connection, *, limit: int = 10, include_used: bool 
     ]
 
 
-def render_candidate_rankings(connection, *, limit: int = 10, include_used: bool = False, user_key: str = "default") -> str:
-    rankings = build_candidate_rankings(connection, limit=limit, include_used=include_used, user_key=user_key)
+def render_candidate_rankings(
+    connection,
+    *,
+    limit: int = 10,
+    include_used: bool = False,
+    user_key: str = "default",
+    vision_enabled: bool = True,
+) -> str:
+    rankings = build_candidate_rankings(
+        connection,
+        limit=limit,
+        include_used=include_used,
+        user_key=user_key,
+        vision_enabled=vision_enabled,
+    )
     lines = ["Candidate recommendations", "Local deterministic ranking; advisory only."]
     if include_used:
         lines.append("Include-used mode: previously used media are visible for audit or intentional reuse.")
@@ -239,7 +647,10 @@ def render_candidate_rankings(connection, *, limit: int = 10, include_used: bool
             ]
         )
         return "\n".join(lines)
-    lines.append("Sparse analytics note: performance data is not weighted strongly yet.")
+    if any(any(item.startswith("Learned signal:") for item in ranking.score_breakdown) for ranking in rankings):
+        lines.append("Learned weights note: stored insight-driven weights are applied when relevant.")
+    else:
+        lines.append("Sparse analytics note: performance data is not weighted strongly yet.")
     for ranking in rankings:
         lines.extend(
             [
@@ -509,7 +920,16 @@ class _CandidateScore:
     next_safe_command: str
 
 
-def _rank_candidate(row, goal_terms: set[str], analytics_sparse: bool, *, include_used: bool = False) -> _CandidateScore:
+def _rank_candidate(
+    row,
+    goal_terms: set[str],
+    analytics_sparse: bool,
+    *,
+    include_used: bool = False,
+    vision_stats,
+    learned_weights: dict[tuple[str, str], RecommendationWeightRecord],
+    weights_stale: bool,
+) -> _CandidateScore:
     candidate_id = int(row[0])
     title = str(row[1])
     source_folder = row[2] or ""
@@ -521,7 +941,9 @@ def _rank_candidate(row, goal_terms: set[str], analytics_sparse: bool, *, includ
     included_media_count = int(row[8] or 0)
     dimensions_known_count = int(row[9] or 0)
     included_paths = [path for path in (row[10] or "").split("\n") if path]
-    used_media_count = int(row[11] or 0)
+    lead_width = int(row[11]) if row[11] is not None else None
+    lead_height = int(row[12]) if row[12] is not None else None
+    used_media_count = int(row[13] or 0)
     fresh_media_count = max(included_media_count - used_media_count, 0)
     missing_file_count = sum(1 for path in included_paths if not Path(path).exists())
     score = 0
@@ -610,6 +1032,50 @@ def _rank_candidate(row, goal_terms: set[str], analytics_sparse: bool, *, includ
     if analytics_sparse:
         breakdown.append("Learning signal: sparse analytics, performance is not weighted strongly")
 
+    if vision_stats is not None:
+        breakdown.append(
+            f"Vision: avg sharpness {vision_stats.avg_sharpness:.2f}, exposure {vision_stats.avg_exposure:.2f}, overall {vision_stats.avg_overall:.2f}"
+        )
+        if vision_stats.avg_overall >= vision_stats.overall_median + 0.05:
+            score += 6
+            breakdown.append(
+                f"Vision: overall quality above local median {vision_stats.overall_median:.2f}"
+            )
+        elif vision_stats.avg_overall <= vision_stats.overall_median - 0.05:
+            score -= 6
+            breakdown.append(
+                f"Vision: overall quality below local median {vision_stats.overall_median:.2f}"
+            )
+        breakdown.append(
+            f"Vision: duplicate pairs {vision_stats.duplicate_pair_count} flagged at threshold 0.92"
+        )
+        if vision_stats.duplicate_pair_count:
+            score -= min(vision_stats.duplicate_pair_count * 4, 12)
+            warnings.append(
+                f"Vision flagged {vision_stats.duplicate_pair_count} near-duplicate pair(s); narrow redundant frames before review."
+            )
+
+    lead_orientation = _orientation_bucket(lead_width, lead_height)
+    learned_signal_buckets = {
+        "post_type": post_type,
+        "lead_photo_orientation": lead_orientation,
+    }
+    if learned_weights:
+        for signal_name, bucket in learned_signal_buckets.items():
+            if not bucket:
+                continue
+            record = learned_weights.get((signal_name, bucket))
+            if record is None:
+                continue
+            contribution = int(round(record.weight * record.confidence * _WEIGHT_SCORE_SCALE))
+            if contribution:
+                score += contribution
+            breakdown.append(
+                f"Learned signal: {signal_name} {bucket} weight {record.weight:.2f} (confidence {record.confidence:.2f}, n={record.sample_size})"
+            )
+        if weights_stale:
+            warnings.append("Stored recommendation weights are older than 30 days; retrain before trusting small differences.")
+
     return _CandidateScore(
         candidate_id=candidate_id,
         title=title,
@@ -627,6 +1093,261 @@ def _rank_candidate(row, goal_terms: set[str], analytics_sparse: bool, *, includ
         warnings=warnings,
         next_safe_command=next_safe_command,
     )
+
+
+def _recommendation_weight_from_row(row) -> RecommendationWeightRecord:
+    return RecommendationWeightRecord(
+        signal=str(row[0]),
+        bucket=str(row[1]),
+        weight=float(row[2]),
+        confidence=float(row[3]),
+        sample_size=int(row[4]),
+        target_metric=str(row[5]),
+        computed_at=str(row[6]),
+        is_override=bool(row[7]),
+        overridden_by=str(row[8]) if row[8] is not None else None,
+        notes=str(row[9]) if row[9] is not None else None,
+    )
+
+
+def _normalize_signal(signal: str) -> str:
+    normalized = re.sub(r"[^a-z0-9_]+", "_", signal.strip().lower()).strip("_")
+    if normalized not in _RECOMMENDATION_SIGNALS:
+        raise ValueError(f"Unsupported recommendation signal: {signal}")
+    return normalized
+
+
+def _normalize_bucket(bucket: str) -> str:
+    normalized = str(bucket).strip().lower()
+    if not normalized:
+        raise ValueError("Recommendation weight bucket must not be empty")
+    return normalized
+
+
+def _normalize_target_metric(target_metric: str) -> str:
+    normalized = re.sub(r"[^a-z0-9_+]+", "_", target_metric.strip().lower()).strip("_")
+    aliases = {
+        "saves_plus_shares": "saves_plus_shares",
+        "saves_shares": "saves_plus_shares",
+        "saves+shares": "saves_plus_shares",
+        "saved_plus_shares": "saves_plus_shares",
+        "saves": "saves",
+        "saved": "saves",
+        "shares": "shares",
+        "follower_delta": "follower_delta",
+    }
+    return aliases.get(normalized, normalized)
+
+
+def _load_published_signal_examples(
+    connection,
+    *,
+    target_metric: str,
+    half_life_days: int,
+    as_of: Optional[str],
+) -> tuple[list[_PublishedSignalExample], str, Optional[str]]:
+    rows = connection.execute(
+        """
+        select pps.draft_id,
+               pps.post_type,
+               pps.final_caption,
+               pps.media_dimensions_json,
+               pps.actual_published_at,
+               pps.location_page_id,
+               mis.metrics_json
+        from published_post_snapshots pps
+        left join media_insight_snapshots mis
+          on mis.id = (
+            select mis2.id
+            from media_insight_snapshots mis2
+            where mis2.draft_id = pps.draft_id
+            order by mis2.collected_at desc, mis2.id desc
+            limit 1
+          )
+        order by pps.actual_published_at desc, pps.id desc
+        """
+    ).fetchall()
+    if not rows:
+        return [], target_metric, None
+
+    account_snapshots = _list_account_metric_points(connection)
+    reference_time = _parse_iso_datetime(as_of) if as_of else datetime.now().astimezone()
+    candidate_metrics = [target_metric] + [
+        metric
+        for metric in ("saves_plus_shares", "saves", "shares", "follower_delta")
+        if metric != target_metric
+    ]
+    examples_by_metric: dict[str, list[_PublishedSignalExample]] = {metric: [] for metric in candidate_metrics}
+    for row in rows:
+        draft_id = int(row[0])
+        post_type = str(row[1] or "unknown")
+        caption = str(row[2] or "")
+        media_dimensions = json.loads(row[3]) if row[3] else []
+        published_at = _parse_iso_datetime(str(row[4]))
+        location_page_id = str(row[5]) if row[5] is not None else None
+        metrics = json.loads(row[6]) if row[6] else {}
+        age_days = max((reference_time - published_at).total_seconds() / 86400, 0.0)
+        recency_weight = compute_recency_weight(age_days=age_days, half_life_days=half_life_days)
+        buckets = {
+            "post_type": post_type,
+            "hour_of_day": str(published_at.hour),
+            "day_of_week": str(published_at.weekday()),
+            "hashtag_count_bucket": _hashtag_count_bucket(caption),
+            "caption_length_bucket": _caption_length_bucket(caption),
+            "has_location_tag": "yes" if location_page_id else "no",
+            "lead_photo_orientation": _media_dimensions_orientation(media_dimensions),
+        }
+        for metric_name in candidate_metrics:
+            value = _metric_value_for_target(metric_name, metrics, published_at, account_snapshots)
+            if value is None:
+                continue
+            examples_by_metric[metric_name].append(
+                _PublishedSignalExample(
+                    draft_id=draft_id,
+                    published_at=published_at,
+                    recency_weight=recency_weight,
+                    target_value=value,
+                    buckets=buckets,
+                )
+            )
+    for metric_name in candidate_metrics:
+        if examples_by_metric[metric_name]:
+            warning = None
+            if metric_name != target_metric:
+                warning = f"Requested target metric {target_metric} was unavailable; fell back to {metric_name}."
+            return examples_by_metric[metric_name], metric_name, warning
+    return [], target_metric, f"No usable metric rows were found for {target_metric}; deterministic priors remain active."
+
+
+def _list_account_metric_points(connection) -> list[tuple[datetime, int]]:
+    rows = connection.execute(
+        """
+        select collected_at, follower_count
+        from account_metric_snapshots
+        where follower_count is not null
+        order by collected_at asc, id asc
+        """
+    ).fetchall()
+    return [(_parse_iso_datetime(str(row[0])), int(row[1])) for row in rows]
+
+
+def _metric_value_for_target(
+    target_metric: str,
+    metrics: dict,
+    published_at: datetime,
+    account_snapshots: list[tuple[datetime, int]],
+) -> Optional[float]:
+    if target_metric == "saves":
+        return _metric_number(metrics, "saved", "saves")
+    if target_metric == "shares":
+        return _metric_number(metrics, "shares", "share")
+    if target_metric == "saves_plus_shares":
+        saved = _metric_number(metrics, "saved", "saves") or 0.0
+        shares = _metric_number(metrics, "shares", "share") or 0.0
+        return saved + shares
+    if target_metric == "follower_delta":
+        return _follower_delta_for_post(published_at, account_snapshots)
+    return None
+
+
+def _metric_number(metrics: dict, *keys: str) -> Optional[float]:
+    for key in keys:
+        if key not in metrics or metrics[key] is None:
+            continue
+        try:
+            return float(metrics[key])
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
+def _follower_delta_for_post(
+    published_at: datetime,
+    account_snapshots: list[tuple[datetime, int]],
+) -> Optional[float]:
+    before = None
+    after = None
+    for collected_at, follower_count in account_snapshots:
+        if collected_at <= published_at:
+            before = follower_count
+        if collected_at >= published_at:
+            after = follower_count
+            break
+    if before is None or after is None:
+        return None
+    return float(after - before)
+
+
+def _weighted_mean(values: list[tuple[float, float]]) -> float:
+    total_weight = sum(weight for _value, weight in values)
+    if total_weight <= 0:
+        return 0.0
+    return sum(value * weight for value, weight in values) / total_weight
+
+
+def _weighted_std(values: list[tuple[float, float]], *, mean: float) -> float:
+    total_weight = sum(weight for _value, weight in values)
+    if total_weight <= 0:
+        return 0.0
+    variance = sum(weight * ((value - mean) ** 2) for value, weight in values) / total_weight
+    return math.sqrt(max(variance, 0.0))
+
+
+def _clip_weight(value: float) -> float:
+    if not math.isfinite(value):
+        return 0.0
+    return max(-2.0, min(2.0, value))
+
+
+def _hashtag_count_bucket(caption: str) -> str:
+    count = len(re.findall(r"(?<!\w)#[A-Za-z0-9_]+", caption or ""))
+    if count == 0:
+        return "0"
+    if count <= 5:
+        return "1_5"
+    if count <= 15:
+        return "6_15"
+    if count <= 30:
+        return "16_30"
+    return "31_plus"
+
+
+def _caption_length_bucket(caption: str) -> str:
+    length = len((caption or "").strip())
+    if length < 50:
+        return "lt_50"
+    if length <= 150:
+        return "50_150"
+    if length <= 500:
+        return "151_500"
+    return "500_plus"
+
+
+def _media_dimensions_orientation(media_dimensions: list[dict]) -> str:
+    if not media_dimensions:
+        return "unknown"
+    first = media_dimensions[0] if isinstance(media_dimensions[0], dict) else {}
+    width = first.get("width")
+    height = first.get("height")
+    return _orientation_bucket(width, height)
+
+
+def _orientation_bucket(width: Optional[int], height: Optional[int]) -> str:
+    if width is None or height is None:
+        return "unknown"
+    if width == height:
+        return "square"
+    if height > width:
+        return "portrait"
+    return "landscape"
+
+
+def _recommendation_weights_stale(weights: list[RecommendationWeightRecord]) -> bool:
+    if not weights:
+        return False
+    newest = max(_parse_iso_datetime(record.computed_at) for record in weights)
+    age_days = (datetime.now().astimezone() - newest).total_seconds() / 86400
+    return age_days > _WEIGHT_STALE_AFTER_DAYS
 
 
 def _draft_exists(connection, post_id: int) -> bool:

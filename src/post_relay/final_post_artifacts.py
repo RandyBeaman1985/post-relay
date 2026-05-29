@@ -8,6 +8,7 @@ from PIL import Image, ImageDraw, ImageFont, ImageOps
 from post_relay.config import ReviewArtifactsConfig
 from post_relay.contact_sheet_design import ContactSheetPhoto, crop_box, label_from_index, ratio_label
 from post_relay.final_publish_preview import compose_final_meta_caption
+from post_relay.media_previews import format_duration_ms, load_preview_image
 from post_relay.media_selection import build_draft_media_plan
 from post_relay.repository import get_draft, get_draft_location_tag, get_guided_draft_package
 
@@ -62,11 +63,15 @@ def render_final_post_preview_artifact(
     draft_id: int,
     config: ReviewArtifactsConfig,
     *,
+    ffmpeg_path: str = "ffmpeg",
+    thumbnail_offset_seconds: float = 1.0,
     ratio: float = 0.8,
 ) -> FinalPostPreviewArtifactPackage:
     draft = get_draft(connection, draft_id)
     if draft is None:
         raise ValueError(f"Post #{draft_id} was not found")
+    if draft.post_type == "reel" and ratio == 0.8:
+        ratio = 9 / 16
     plan = build_draft_media_plan(connection, draft_id)
     items = [item for item in plan.items if item.include_status == "included"]
     artifact_root = config.root / f"draft-{draft_id}"
@@ -116,13 +121,26 @@ def render_final_post_preview_artifact(
     canvas = Image.new("RGBA", (width, height), PAPER + (255,))
     draw = ImageDraw.Draw(canvas)
 
-    _draw_header(draw, width, len(items), ratio_label(ratio), label_from_index(items[0].review_number) if items else "-", title_font, small)
+    _draw_header(
+        draw,
+        width,
+        len(items),
+        ratio_label(ratio),
+        label_from_index(items[0].review_number) if items else "-",
+        title_font,
+        small,
+        post_type=draft.post_type,
+    )
 
     ordered_files: list[str] = []
+    reel_thumbs_root = artifact_root / "reel_thumbs"
+    reel_thumbs_root.mkdir(parents=True, exist_ok=True)
     y0 = header_h + body_top
     for index, item in enumerate(items):
         source = Path(item.local_file_path)
-        ordered_files.append(source.name)
+        media_type, duration_ms = _photo_media_metadata(connection, source.as_posix())
+        duration_label = format_duration_ms(duration_ms)
+        ordered_files.append(source.name if duration_label is None else f"{source.name} · {duration_label}")
         row = index // columns
         col = index % columns
         row_count = min(columns, len(items) - row * columns)
@@ -130,11 +148,16 @@ def render_final_post_preview_artifact(
         row_x0 = side_pad + ((width - side_pad * 2) - row_width) // 2
         x = row_x0 + col * (slide_w + gap)
         y = y0 + row * (slide_h + slide_label_h + row_gap)
-        with Image.open(source) as raw:
-            image = ImageOps.exif_transpose(raw).convert("RGB")
+        image = load_preview_image(
+            source,
+            media_type=media_type,
+            ffmpeg_path=ffmpeg_path,
+            thumbnail_offset_seconds=thumbnail_offset_seconds,
+            video_thumbnail_path=reel_thumbs_root / f"{index + 1:02d}-{source.stem}.jpg",
+        )
         photo = ContactSheetPhoto(
             n=item.review_number,
-            file=source.name,
+            file=ordered_files[-1],
             src=source.as_posix(),
             w=image.width,
             h=image.height,
@@ -142,8 +165,15 @@ def render_final_post_preview_artifact(
             ax=item.crop_anchor_x,
             ay=item.crop_anchor_y,
             tight=item.crop_tightness,
+            crop_x=item.crop_box_x,
+            crop_y=item.crop_box_y,
+            crop_w=item.crop_box_width,
+            crop_h=item.crop_box_height,
         )
-        _draw_slide(canvas, draw, image, photo, x, y, slide_w, slide_h, ratio, index, len(items), small, mono)
+        try:
+            _draw_slide(canvas, draw, image, photo, x, y, slide_w, slide_h, ratio, index, len(items), small, mono)
+        finally:
+            image.close()
 
     caption_y = header_h + body_h
     draw.line((0, caption_y, width, caption_y), fill=LINE, width=_px(1))
@@ -170,16 +200,29 @@ def render_final_post_preview_artifact(
     )
 
 
-def _draw_header(draw: ImageDraw.ImageDraw, width: int, count: int, ratio_text: str, lead_label: str, title_font: ImageFont.ImageFont, small: ImageFont.ImageFont) -> None:
+def _draw_header(
+    draw: ImageDraw.ImageDraw,
+    width: int,
+    count: int,
+    ratio_text: str,
+    lead_label: str,
+    title_font: ImageFont.ImageFont,
+    small: ImageFont.ImageFont,
+    *,
+    post_type: str,
+) -> None:
     x = _px(24)
     y = _px(20)
-    for text, fill in [("CAROUSEL PREVIEW", MUTED), (f"{count:02d} SLIDES", MUTED), (ratio_text.upper(), AMBER)]:
+    media_label = "REEL PREVIEW" if post_type == "reel" else "CAROUSEL PREVIEW"
+    count_label = f"{count:02d} CLIP" if post_type == "reel" and count == 1 else f"{count:02d} SLIDES"
+    for text, fill in [(media_label, MUTED), (count_label, MUTED), (ratio_text.upper(), AMBER)]:
         draw.text((x, y), text, fill=fill, font=small)
         x += _text_w(draw, text, small) + _px(10)
         if fill != AMBER:
             draw.ellipse((x, y + _px(7), x + _px(3), y + _px(10)), fill=MUTED_SOFT)
             x += _px(13)
-    draw.text((_px(24), _px(41)), "Final post · ordered", fill=TEXT, font=title_font)
+    title = "Final reel · ordered" if post_type == "reel" else "Final post · ordered"
+    draw.text((_px(24), _px(41)), title, fill=TEXT, font=title_font)
     sub = f"LEAD {lead_label}"
     sw = _text_w(draw, sub, small)
     draw.text((width - _px(24) - sw, _px(47)), sub[:-len(lead_label)], fill=MUTED, font=small)
@@ -222,6 +265,18 @@ def _metadata_tags(connection, draft, ratio_text: str) -> list[str]:
     tags.append(f"TYPE · {draft.post_type.replace('_', ' ').upper()}")
     tags.append(f"RATIO · {ratio_text}")
     return tags
+
+
+def _photo_media_metadata(connection, local_file_path: str) -> tuple[str, int | None]:
+    row = connection.execute(
+        "select media_type, duration_ms from photos where local_file_path = ?",
+        (local_file_path,),
+    ).fetchone()
+    if row is None:
+        return "image", None
+    media_type = str(row[0] or "image")
+    duration_ms = int(row[1]) if row[1] is not None else None
+    return media_type, duration_ms
 
 
 def _draw_metadata_tag(draw: ImageDraw.ImageDraw, x: int, y: int, text: str, font: ImageFont.ImageFont) -> int:

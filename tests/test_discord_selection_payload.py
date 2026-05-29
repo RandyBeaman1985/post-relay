@@ -157,3 +157,58 @@ photo_sources:
     assert "Select 2 of 3 suggested photos" in result.output
     assert "1. 01-hero.jpg" in result.output
     assert contact_sheet.as_posix() in result.output
+
+
+def test_cli_discord_selection_preview_passes_artifact_paths_to_inline_renderer(tmp_path: Path, monkeypatch):
+    root = tmp_path / "processed"
+    folder = root / "2025" / "osaka"
+    folder.mkdir(parents=True)
+    for filename in ["01-hero.jpg", "02-food.jpg", "03-street.jpg"]:
+        (folder / filename).write_bytes(b"fake image")
+    contact_sheet = tmp_path / "artifacts" / "draft-1" / "contact-sheet-select.png"
+    contact_sheet.parent.mkdir(parents=True)
+    contact_sheet.write_bytes(b"fake contact sheet")
+    config_path = tmp_path / "photo_sources.yaml"
+    config_path.write_text(
+        f"""
+photo_sources:
+  - name: processed
+    root: {root.as_posix()}
+    source_type: processed_folder
+""".strip()
+    )
+    db_path = tmp_path / "post_relay.sqlite"
+
+    runner.invoke(app, ["index", "scan", "--config", str(config_path), "--db", str(db_path)])
+    runner.invoke(app, ["candidates", "build", "--db", str(db_path)])
+    runner.invoke(app, ["drafts", "create", "--candidate-id", "1", "--db", str(db_path)])
+
+    observed: dict[str, object] = {}
+
+    def _fake_render(paths, *, no_inline=False):
+        observed["paths"] = list(paths)
+        observed["no_inline"] = no_inline
+        return []
+
+    monkeypatch.setattr("post_relay.cli.render_inline_file_paths", _fake_render)
+
+    result = runner.invoke(
+        app,
+        [
+            "drafts",
+            "discord-selection-preview",
+            "--post-id",
+            "1",
+            "--target-count",
+            "2",
+            "--artifact-path",
+            str(contact_sheet),
+            "--db",
+            str(db_path),
+            "--no-inline",
+        ],
+    )
+
+    assert result.exit_code == 0
+    assert observed["paths"] == [contact_sheet]
+    assert observed["no_inline"] is True

@@ -22,6 +22,10 @@ class ContactSheetPhoto:
     ax: float = 0.5
     ay: float = 0.5
     tight: float = 1.0
+    crop_x: float | None = None
+    crop_y: float | None = None
+    crop_w: float | None = None
+    crop_h: float | None = None
 
 
 CHESS_COLUMNS = "ABCDE"
@@ -47,6 +51,13 @@ def fit_crop(img_w: int, img_h: int, ratio: float, ax: float = 0.5, ay: float = 
 
 
 def crop_box(photo: ContactSheetPhoto, override_ratio: float | None = None) -> CropBox:
+    if None not in {photo.crop_x, photo.crop_y, photo.crop_w, photo.crop_h}:
+        return CropBox(
+            x=clamp(float(photo.crop_x)),
+            y=clamp(float(photo.crop_y)),
+            w=clamp(float(photo.crop_w)),
+            h=clamp(float(photo.crop_h)),
+        )
     ratio = override_ratio if override_ratio is not None else photo.ratio
     base = fit_crop(photo.w, photo.h, ratio, photo.ax, photo.ay)
     tight = clamp(photo.tight)

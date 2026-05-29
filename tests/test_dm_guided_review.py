@@ -116,7 +116,9 @@ def test_dm_guided_review_reply_without_caption_returns_questions_without_accept
     text = result.to_text()
 
     assert result.accepted_package is None
-    assert package is None
+    assert package is not None
+    assert package.accepted_at is None
+    assert package.accepted_caption_index is None
     assert "DM guided review package" in text
     assert "Caption options:" in text
     assert "Questions for Andrew:" in text

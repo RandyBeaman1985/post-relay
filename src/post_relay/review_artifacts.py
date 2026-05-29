@@ -12,6 +12,7 @@ from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 from post_relay.config import ReviewArtifactsConfig
 from post_relay.contact_sheet_design import ContactSheetPhoto, chess_from_anchor, chess_span, crop_box, label_from_index, ratio_label, tightness_label
+from post_relay.media_previews import format_duration_ms, load_preview_image
 from post_relay.media_selection import build_draft_media_plan
 from post_relay.repository import get_candidate_group, get_draft, list_candidate_group_photo_paths
 
@@ -163,6 +164,8 @@ def render_review_artifacts_for_draft(
     protected_source_roots: Sequence[Path] = (),
     allow_large: bool = False,
     stage: str = "select",
+    ffmpeg_path: str = "ffmpeg",
+    thumbnail_offset_seconds: float = 1.0,
 ) -> ReviewArtifactsPackage:
     draft = get_draft(connection, draft_id)
     if draft is None:
@@ -207,6 +210,10 @@ def render_review_artifacts_for_draft(
     thumbnails_root.mkdir(parents=True, exist_ok=True)
     for stale_thumbnail in thumbnails_root.glob("*.jpg"):
         stale_thumbnail.unlink()
+    reel_thumbs_root = artifact_root / "reel_thumbs"
+    reel_thumbs_root.mkdir(parents=True, exist_ok=True)
+    for stale_thumbnail in reel_thumbs_root.glob("*.jpg"):
+        stale_thumbnail.unlink()
 
     thumbnails: list[ThumbnailArtifact] = []
     contact_sheet_photos: list[tuple[ContactSheetPhoto, Image.Image, bool]] = []
@@ -214,16 +221,26 @@ def render_review_artifacts_for_draft(
     for index, item in enumerate(included_media_items, start=1):
         source = Path(item.local_file_path)
         thumbnail_path = thumbnails_root / f"{index:02d}-{_safe_artifact_stem(source)}.jpg"
-        with Image.open(source) as image:
-            full_image = ImageOps.exif_transpose(image).convert("RGB")
+        media_type, duration_ms = _photo_media_metadata(connection, source.as_posix())
+        reel_thumbnail_path = reel_thumbs_root / f"{index:02d}-{_safe_artifact_stem(source)}.jpg"
+        full_image = load_preview_image(
+            source,
+            media_type=media_type,
+            ffmpeg_path=ffmpeg_path,
+            thumbnail_offset_seconds=thumbnail_offset_seconds,
+            video_thumbnail_path=reel_thumbnail_path,
+        )
+        try:
             thumbnail_image = full_image.copy()
             thumbnail_image.thumbnail(
                 (config.thumbnail_max_px, config.thumbnail_max_px), Image.Resampling.LANCZOS
             )
             thumbnail_image.save(thumbnail_path, format="JPEG", quality=85)
+            duration_label = format_duration_ms(duration_ms)
+            display_file = source.name if duration_label is None else f"{source.name} · {duration_label}"
             contact_photo = ContactSheetPhoto(
                 n=item.review_number,
-                file=source.name,
+                file=display_file,
                 src=source.as_posix(),
                 w=full_image.width,
                 h=full_image.height,
@@ -231,6 +248,10 @@ def render_review_artifacts_for_draft(
                 ax=item.crop_anchor_x,
                 ay=item.crop_anchor_y,
                 tight=item.crop_tightness,
+                crop_x=item.crop_box_x,
+                crop_y=item.crop_box_y,
+                crop_w=item.crop_box_width,
+                crop_h=item.crop_box_height,
             )
             is_lead = item.role == "primary"
             if render_select:
@@ -245,6 +266,8 @@ def render_review_artifacts_for_draft(
                     height=thumbnail_image.height,
                 )
             )
+        finally:
+            full_image.close()
 
     rendered_select_contact_sheet_path = None
     rendered_crop_contact_sheet_path = None
@@ -312,6 +335,18 @@ def _is_relative_to(path: Path, possible_parent: Path) -> bool:
     except ValueError:
         return False
     return True
+
+
+def _photo_media_metadata(connection, local_file_path: str) -> tuple[str, Optional[int]]:
+    row = connection.execute(
+        "select media_type, duration_ms from photos where local_file_path = ?",
+        (local_file_path,),
+    ).fetchone()
+    if row is None:
+        return "image", None
+    media_type = str(row[0] or "image")
+    duration_ms = int(row[1]) if row[1] is not None else None
+    return media_type, duration_ms
 
 
 

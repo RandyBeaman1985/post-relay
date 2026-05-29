@@ -215,3 +215,54 @@ review_artifacts:
     assert "Final Post Preview Artifact" in result.output
     assert "final-post-preview.png" in result.output
     assert (artifact_root / f"draft-{draft.id}" / "final-post-preview.png").is_file()
+
+
+def test_cli_final_preview_artifact_render_passes_inline_preview_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    connection, draft, folder = _build_carousel_draft(tmp_path)
+    artifact_root = tmp_path / "review_artifacts"
+    config = ReviewArtifactsConfig(root=artifact_root, thumbnail_max_px=160, contact_sheet_columns=2)
+    render_review_artifacts_for_draft(connection, draft.id, config, stage="select")
+    render_review_artifacts_for_draft(connection, draft.id, config, stage="crop")
+    connection.close()
+    config_path = tmp_path / "photo_sources.yaml"
+    config_path.write_text(
+        f"""
+photo_sources:
+  - name: processed
+    root: {folder.parents[1].as_posix()}
+    source_type: processed_folder
+review_artifacts:
+  root: {artifact_root.as_posix()}
+  thumbnail_max_px: 160
+  contact_sheet_columns: 2
+  mode: local
+""".strip()
+    )
+
+    observed: dict[str, object] = {}
+
+    def _fake_render(paths, *, no_inline=False):
+        observed["paths"] = list(paths)
+        observed["no_inline"] = no_inline
+        return []
+
+    monkeypatch.setattr("post_relay.cli.render_inline_file_paths", _fake_render)
+
+    result = runner.invoke(
+        app,
+        [
+            "drafts",
+            "final-preview-artifact",
+            "render",
+            "--post-id",
+            str(draft.id),
+            "--config",
+            str(config_path),
+            "--db",
+            str(tmp_path / "post_relay.sqlite"),
+        ],
+    )
+
+    assert result.exit_code == 0
+    assert observed["paths"] == [(artifact_root / f"draft-{draft.id}" / "final-post-preview.png").as_posix()]
+    assert observed["no_inline"] is False

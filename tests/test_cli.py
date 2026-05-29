@@ -1,6 +1,8 @@
 from pathlib import Path
+import subprocess
 
 from PIL import Image
+import pytest
 from typer.testing import CliRunner
 
 from post_relay.cli import app
@@ -9,6 +11,250 @@ from post_relay.repository import create_r2_staged_object_record, list_candidate
 
 
 runner = CliRunner()
+
+
+def test_cli_hosted_print_config_renders_runtime_summary(tmp_path: Path):
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "\n".join(
+            [
+                "POST_RELAY_HOSTED_MASTER_KEY=test-master-key",
+                f"POST_RELAY_HOSTED_DB={(tmp_path / 'hosted.sqlite').as_posix()}",
+                "POST_RELAY_HOSTED_PUBLISH_QUEUE_MODE=redis_queue",
+                "POST_RELAY_HOSTED_REDIS_URL=redis://localhost:6379/5",
+                "POST_RELAY_HOSTED_MEDIA_STORAGE_MODE=local_filesystem",
+            ]
+        )
+    )
+
+    result = runner.invoke(app, ["hosted", "print-config", "--env-file", str(env_file)])
+
+    assert result.exit_code == 0
+    assert "Hosted Runtime Config" in result.output
+    assert "Queue mode: redis_queue" in result.output
+    assert "Redis URL: redis://localhost:6379/5" in result.output
+    assert "Master key: [configured]" in result.output
+
+
+def test_cli_hosted_serve_loads_settings_and_applies_overrides(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "\n".join(
+            [
+                "POST_RELAY_HOSTED_MASTER_KEY=test-master-key",
+                f"POST_RELAY_HOSTED_DB={(tmp_path / 'hosted.sqlite').as_posix()}",
+                "POST_RELAY_HOSTED_HOST=127.0.0.1",
+                "POST_RELAY_HOSTED_PORT=9010",
+            ]
+        )
+    )
+    captured: dict[str, object] = {}
+
+    def fake_serve(settings):
+        captured["settings"] = settings
+
+    monkeypatch.setattr("post_relay.cli.serve_hosted_api_from_settings", fake_serve)
+
+    result = runner.invoke(
+        app,
+        [
+            "hosted",
+            "serve",
+            "--env-file",
+            str(env_file),
+            "--host",
+            "0.0.0.0",
+            "--port",
+            "9133",
+        ],
+    )
+
+    assert result.exit_code == 0
+    settings = captured["settings"]
+    assert settings.host == "0.0.0.0"
+    assert settings.port == 9133
+    assert settings.master_key == "test-master-key"
+
+
+def test_cli_hosted_doctor_renders_readiness_summary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "\n".join(
+            [
+                "POST_RELAY_HOSTED_MASTER_KEY=test-master-key",
+                f"POST_RELAY_HOSTED_DB={(tmp_path / 'hosted.sqlite').as_posix()}",
+            ]
+        )
+    )
+    monkeypatch.setattr(
+        "post_relay.cli.build_hosted_service_health_from_settings",
+        lambda settings: {"status": "ok", "db_ready": True, "storage_ready": True, "queue_ready": True},
+    )
+
+    result = runner.invoke(app, ["hosted", "doctor", "--env-file", str(env_file)])
+
+    assert result.exit_code == 0
+    assert "Hosted Runtime Health" in result.output
+    assert "status: ok" in result.output
+    assert "queue_ready: True" in result.output
+
+
+def test_cli_hosted_worker_once_runs_and_prints_result(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "\n".join(
+            [
+                "POST_RELAY_HOSTED_MASTER_KEY=test-master-key",
+                f"POST_RELAY_HOSTED_DB={(tmp_path / 'hosted.sqlite').as_posix()}",
+            ]
+        )
+    )
+
+    class FakeResult:
+        processed_attempt_id = "attempt-123"
+        status = "published"
+        detail = "processed by hosted worker"
+
+    monkeypatch.setattr("post_relay.cli.run_hosted_publish_worker_once_from_settings", lambda settings: FakeResult())
+
+    result = runner.invoke(app, ["hosted", "worker-once", "--env-file", str(env_file)])
+
+    assert result.exit_code == 0
+    assert "Hosted Worker Result" in result.output
+    assert "processed_attempt_id: attempt-123" in result.output
+    assert "status: published" in result.output
+
+
+def test_cli_hosted_worker_loop_runs_and_prints_summary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "\n".join(
+            [
+                "POST_RELAY_HOSTED_MASTER_KEY=test-master-key",
+                f"POST_RELAY_HOSTED_DB={(tmp_path / 'hosted.sqlite').as_posix()}",
+            ]
+        )
+    )
+
+    class FakeSummary:
+        total_cycles = 3
+        active_cycles = 1
+        idle_cycles = 2
+        total_processed_count = 1
+        last_result_status = "idle"
+        last_result_detail = "No due queued hosted publish attempts were found."
+
+    monkeypatch.setattr("post_relay.cli.run_hosted_publish_worker_loop", lambda settings, **kwargs: FakeSummary())
+
+    result = runner.invoke(
+        app,
+        [
+            "hosted",
+            "worker-loop",
+            "--env-file",
+            str(env_file),
+            "--max-attempts",
+            "5",
+            "--poll-interval-seconds",
+            "0.5",
+            "--max-cycles",
+            "3",
+        ],
+    )
+
+    assert result.exit_code == 0
+    assert "Hosted Worker Loop Summary" in result.output
+    assert "total_cycles: 3" in result.output
+    assert "total_processed_count: 1" in result.output
+
+
+def test_cli_hosted_deployment_check_renders_report(monkeypatch: pytest.MonkeyPatch):
+    class FakeReport:
+        ready = True
+        compose_path = Path("docker-compose.hosted.yml")
+        dockerfile_path = Path("Dockerfile.hosted")
+        services = ["api", "worker", "postgres", "redis", "minio"]
+        missing_services = []
+        api_command = "post-relay hosted serve --env-file /app/.env --host 0.0.0.0"
+        worker_command = "post-relay hosted worker-loop --env-file /app/.env"
+        required_env = {"POST_RELAY_HOSTED_DB": "present"}
+        issues = []
+
+    monkeypatch.setattr("post_relay.cli.build_hosted_deployment_report", lambda compose_path: FakeReport())
+    monkeypatch.setattr(
+        "post_relay.cli.render_hosted_deployment_report",
+        lambda report: "Hosted Deployment Report\nready: True\nservices: api, worker, postgres, redis, minio",
+    )
+
+    result = runner.invoke(app, ["hosted", "deployment-check"])
+
+    assert result.exit_code == 0
+    assert "Hosted Deployment Report" in result.output
+    assert "ready: True" in result.output
+
+
+def test_cli_hosted_bootstrap_renders_report(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "\n".join(
+            [
+                "POST_RELAY_HOSTED_MASTER_KEY=test-master-key",
+                f"POST_RELAY_HOSTED_DB={(tmp_path / 'hosted.sqlite').as_posix()}",
+            ]
+        )
+    )
+
+    class FakeReport:
+        ready = True
+        db_initialized = True
+        queue_ready = True
+        storage_ready = True
+        bucket_created = False
+
+    monkeypatch.setattr("post_relay.cli.bootstrap_hosted_runtime_from_settings", lambda settings: FakeReport())
+    monkeypatch.setattr(
+        "post_relay.cli.render_hosted_runtime_bootstrap_report",
+        lambda report: "Hosted Runtime Bootstrap\nready: True\ndb_initialized: True",
+    )
+
+    result = runner.invoke(app, ["hosted", "bootstrap", "--env-file", str(env_file)])
+
+    assert result.exit_code == 0
+    assert "Hosted Runtime Bootstrap" in result.output
+    assert "ready: True" in result.output
+
+
+def test_cli_hosted_smoke_local_renders_report(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "\n".join(
+            [
+                "POST_RELAY_HOSTED_MASTER_KEY=test-master-key",
+                f"POST_RELAY_HOSTED_DB={(tmp_path / 'hosted.sqlite').as_posix()}",
+            ]
+        )
+    )
+
+    class FakeReport:
+        passed = True
+        account_email = "smoke@example.com"
+        draft_id = "draft-1"
+        publish_attempt_id = "attempt-1"
+        worker_status = "published"
+        final_draft_status = "posted"
+        publish_attempt_status = "published"
+
+    monkeypatch.setattr("post_relay.cli.run_hosted_local_smoke", lambda settings: FakeReport())
+    monkeypatch.setattr(
+        "post_relay.cli.render_hosted_local_smoke_report",
+        lambda report: "Hosted Local Smoke\npassed: True\nworker_status: published",
+    )
+
+    result = runner.invoke(app, ["hosted", "smoke-local", "--env-file", str(env_file)])
+
+    assert result.exit_code == 0
+    assert "Hosted Local Smoke" in result.output
+    assert "passed: True" in result.output
 
 
 def test_cli_db_init_creates_database(tmp_path: Path):
@@ -230,6 +476,50 @@ review_artifacts:
     assert len(list((artifact_root / "draft-1" / "thumbnails").glob("*.jpg"))) == 2
 
 
+def test_cli_drafts_reel_thumbnail_creates_expected_artifact(tmp_path: Path):
+    root = tmp_path / "processed"
+    folder = root / "2025" / "tokyo-reel"
+    folder.mkdir(parents=True)
+    _make_test_video(folder / "clip.mp4", duration_seconds=4, size="720x1280")
+    artifact_root = tmp_path / "review_artifacts"
+    config_path = tmp_path / "photo_sources.yaml"
+    config_path.write_text(
+        f"""
+photo_sources:
+  - name: processed
+    root: {root.as_posix()}
+    source_type: processed_folder
+review_artifacts:
+  root: {artifact_root.as_posix()}
+video:
+  ffmpeg_path: ffmpeg
+  thumbnail_default_offset_seconds: 1.0
+""".strip()
+    )
+    db_path = tmp_path / "post_relay.sqlite"
+
+    runner.invoke(app, ["index", "scan", "--config", str(config_path), "--db", str(db_path)])
+    runner.invoke(app, ["candidates", "build", "--db", str(db_path)])
+    runner.invoke(app, ["drafts", "create", "--candidate-id", "1", "--db", str(db_path)])
+    result = runner.invoke(
+        app,
+        [
+            "drafts",
+            "reel-thumbnail",
+            "--post-id",
+            "1",
+            "--config",
+            str(config_path),
+            "--db",
+            str(db_path),
+        ],
+    )
+
+    assert result.exit_code == 0
+    assert "Reel Thumbnail" in result.output
+    assert (artifact_root / "draft-1" / "reel_thumbs" / "01-clip.jpg").is_file()
+
+
 def test_cli_draft_r2_stage_plan_prints_sanitized_no_network_plan(tmp_path: Path):
     root = tmp_path / "processed"
     folder = root / "2025" / "tokyo"
@@ -299,6 +589,34 @@ r2_staging:
     assert "contact-sheet-crop.png" not in result.output
     assert "No network calls were made." in result.output
     assert tmp_path.as_posix() not in result.output.split("Object keys:")[-1]
+
+
+def _make_test_video(path: Path, *, duration_seconds: int, size: str) -> None:
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            f"color=c=black:s={size}:d={duration_seconds}",
+            "-f",
+            "lavfi",
+            "-i",
+            "anullsrc=channel_layout=stereo:sample_rate=44100",
+            "-shortest",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            path.as_posix(),
+        ],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
 
 
 def test_cli_draft_r2_stage_upload_and_cleanup_are_dry_run_by_default(tmp_path: Path):
@@ -425,6 +743,78 @@ photo_sources:
     assert preview_result.exit_code == 0
     assert preview_result.output.index("03-hero.jpg") < preview_result.output.index("01-wide.jpg")
     assert "02-detail.jpg" not in preview_result.output
+
+
+def test_drafts_media_plan_uses_existing_artifact_paths_for_inline_preview(tmp_path, monkeypatch):
+    from PIL import Image
+
+    photo_root = tmp_path / "photos"
+    day_folder = photo_root / "2024" / "kyoto"
+    day_folder.mkdir(parents=True)
+    Image.new("RGB", (400, 300), color="red").save(day_folder / "01-kinkakuji.jpg", format="JPEG")
+    Image.new("RGB", (300, 400), color="blue").save(day_folder / "02-gion.jpg", format="JPEG")
+
+    config_path = tmp_path / "photo_sources.yaml"
+    artifact_root = tmp_path / "review_artifacts"
+    config_path.write_text(
+        f"""
+photo_sources:
+  - name: local
+    root: {photo_root.as_posix()}
+    source_type: processed_folder
+review_artifacts:
+  root: {artifact_root.as_posix()}
+  thumbnail_max_px: 120
+  contact_sheet_columns: 2
+  mode: local
+""".strip()
+    )
+    db_path = tmp_path / "post_relay.sqlite"
+
+    runner.invoke(app, ["index", "scan", "--config", str(config_path), "--db", str(db_path)])
+    runner.invoke(app, ["candidates", "build", "--db", str(db_path)])
+    runner.invoke(app, ["drafts", "create", "--candidate-id", "1", "--db", str(db_path)])
+    runner.invoke(
+        app,
+        [
+            "drafts",
+            "artifacts",
+            "render",
+            "--post-id",
+            "1",
+            "--config",
+            str(config_path),
+            "--db",
+            str(db_path),
+        ],
+    )
+
+    observed: dict[str, object] = {}
+
+    def _fake_render(paths, *, no_inline=False):
+        observed["paths"] = list(paths)
+        observed["no_inline"] = no_inline
+        return []
+
+    monkeypatch.setattr("post_relay.cli.render_inline_file_paths", _fake_render)
+
+    plan_result = runner.invoke(
+        app,
+        [
+            "drafts",
+            "media-plan",
+            "--post-id",
+            "1",
+            "--db",
+            str(db_path),
+            "--config",
+            str(config_path),
+        ],
+    )
+
+    assert plan_result.exit_code == 0
+    assert observed["paths"] == [(artifact_root / "draft-1" / "contact-sheet-select.png").as_posix()]
+    assert observed["no_inline"] is False
 
 
 def test_cli_draft_approval_and_edit_invalidation_flow(tmp_path: Path):

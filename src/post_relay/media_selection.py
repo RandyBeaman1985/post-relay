@@ -10,9 +10,11 @@ from post_relay.repository import (
     DraftRecord,
     get_draft,
     invalidate_active_approvals,
+    list_media_crops,
     list_active_approvals,
     list_candidate_group_photo_items,
     mark_r2_staged_objects_stale_for_draft,
+    upsert_media_crop,
     update_candidate_group_photo_crop,
     update_candidate_group_photo_item,
     update_draft_content,
@@ -39,6 +41,11 @@ class DraftMediaPlanItem:
     crop_anchor_x: float = 0.5
     crop_anchor_y: float = 0.5
     crop_tightness: float = 1.0
+    crop_box_x: Optional[float] = None
+    crop_box_y: Optional[float] = None
+    crop_box_width: Optional[float] = None
+    crop_box_height: Optional[float] = None
+    crop_aspect_ratio: Optional[str] = None
 
     @property
     def crop_anchor(self) -> str:
@@ -123,11 +130,14 @@ class DraftMediaSelectionResult:
 
 def build_draft_media_plan(connection, draft_id: int) -> DraftMediaPlan:
     draft = _require_draft(connection, draft_id)
-    current_items = list_candidate_group_photo_items(connection, draft.candidate_group_id)
+    current_items = _apply_media_crop_overrides(
+        list_candidate_group_photo_items(connection, draft.candidate_group_id),
+        list_media_crops(connection, draft.id),
+    )
     return DraftMediaPlan(
         draft_id=draft.id,
         post_type=draft.post_type,
-        items=_number_items(current_items),
+        items=_number_items(current_items, post_type=draft.post_type),
     )
 
 
@@ -142,7 +152,7 @@ def apply_draft_media_selection(
 ) -> DraftMediaSelectionResult:
     draft = _require_draft(connection, draft_id)
     original_items = list_candidate_group_photo_items(connection, draft.candidate_group_id)
-    numbered_original = _number_items(original_items)
+    numbered_original = _number_items(original_items, post_type=draft.post_type)
     if not numbered_original:
         raise InvalidMediaSelection(f"Post #{draft_id} has no candidate media to select")
 
@@ -213,7 +223,10 @@ def apply_draft_media_selection(
     )
     connection.commit()
 
-    refreshed_items = _number_items(list_candidate_group_photo_items(connection, draft.candidate_group_id))
+    refreshed_items = _number_items(
+        list_candidate_group_photo_items(connection, draft.candidate_group_id),
+        post_type=final_post_type,
+    )
     return DraftMediaSelectionResult(
         draft_id=draft.id,
         post_type=final_post_type,
@@ -226,7 +239,7 @@ def apply_draft_media_selection(
 def apply_draft_crop_feedback(connection, draft_id: int, *, crop_edits: dict[int, dict]) -> DraftCropFeedbackResult:
     draft = _require_draft(connection, draft_id)
     original_items = list_candidate_group_photo_items(connection, draft.candidate_group_id)
-    numbered_original = _number_items(original_items)
+    numbered_original = _number_items(original_items, post_type=draft.post_type)
     if not numbered_original:
         raise InvalidMediaSelection(f"Post #{draft_id} has no candidate media to crop")
     by_number = {item.review_number: item for item in numbered_original}
@@ -269,12 +282,38 @@ def apply_draft_crop_feedback(connection, draft_id: int, *, crop_edits: dict[int
     )
     connection.commit()
 
-    refreshed = _number_items(list_candidate_group_photo_items(connection, draft.candidate_group_id))
+    refreshed = _number_items(
+        list_candidate_group_photo_items(connection, draft.candidate_group_id),
+        post_type=draft.post_type,
+    )
     refreshed_by_number = {item.review_number: item for item in refreshed}
     return DraftCropFeedbackResult(
         draft_id=draft.id,
         updated_items=[refreshed_by_number[number] for number in changed_numbers],
         invalidated_approval_count=invalidated_count,
+    )
+
+
+def save_normalized_crop_box(
+    connection,
+    *,
+    draft_id: int,
+    photo_id: int,
+    aspect_ratio: str,
+    x: float,
+    y: float,
+    width: float,
+    height: float,
+) -> None:
+    upsert_media_crop(
+        connection,
+        draft_id=draft_id,
+        photo_id=photo_id,
+        aspect_ratio=aspect_ratio,
+        x=clamp(x),
+        y=clamp(y),
+        width=clamp(width),
+        height=clamp(height),
     )
 
 
@@ -319,7 +358,12 @@ def _require_draft(connection, draft_id: int) -> DraftRecord:
     return draft
 
 
-def _number_items(items: list[CandidateGroupPhotoItemRecord]) -> list[DraftMediaPlanItem]:
+def _number_items(
+    items: list[CandidateGroupPhotoItemRecord],
+    *,
+    post_type: str,
+) -> list[DraftMediaPlanItem]:
+    default_crop_ratio = 9 / 16 if post_type == "reel" else 1.0
     return [
         DraftMediaPlanItem(
             review_number=index,
@@ -327,13 +371,51 @@ def _number_items(items: list[CandidateGroupPhotoItemRecord]) -> list[DraftMedia
             local_file_path=item.local_file_path,
             role=item.role,
             include_status=item.include_status,
-            crop_ratio=item.crop_ratio if item.crop_ratio is not None else 1.0,
+            crop_ratio=item.crop_ratio if item.crop_ratio is not None else default_crop_ratio,
             crop_anchor_x=item.crop_anchor_x if item.crop_anchor_x is not None else 0.5,
             crop_anchor_y=item.crop_anchor_y if item.crop_anchor_y is not None else 0.5,
             crop_tightness=item.crop_tightness if item.crop_tightness is not None else 1.0,
+            crop_box_x=item.crop_box_x,
+            crop_box_y=item.crop_box_y,
+            crop_box_width=item.crop_box_width,
+            crop_box_height=item.crop_box_height,
+            crop_aspect_ratio=item.crop_aspect_ratio,
         )
         for index, item in enumerate(items, start=1)
     ]
+
+
+def _apply_media_crop_overrides(
+    items: list[CandidateGroupPhotoItemRecord],
+    media_crops,
+) -> list[CandidateGroupPhotoItemRecord]:
+    by_photo_id = {record.photo_id: record for record in media_crops}
+    merged: list[CandidateGroupPhotoItemRecord] = []
+    for item in items:
+        crop = by_photo_id.get(item.photo_id)
+        if crop is None:
+            merged.append(item)
+            continue
+        merged.append(
+            CandidateGroupPhotoItemRecord(
+                group_id=item.group_id,
+                photo_id=item.photo_id,
+                local_file_path=item.local_file_path,
+                sort_order=item.sort_order,
+                role=item.role,
+                include_status=item.include_status,
+                crop_ratio=item.crop_ratio,
+                crop_anchor_x=item.crop_anchor_x,
+                crop_anchor_y=item.crop_anchor_y,
+                crop_tightness=item.crop_tightness,
+                crop_box_x=crop.x,
+                crop_box_y=crop.y,
+                crop_box_width=crop.width,
+                crop_box_height=crop.height,
+                crop_aspect_ratio=crop.aspect_ratio,
+            )
+        )
+    return merged
 
 
 def _unique_numbers(numbers: Sequence[int]) -> list[int]:

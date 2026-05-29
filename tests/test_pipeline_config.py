@@ -84,3 +84,26 @@ photo_sources:
     assert config.r2_staging.access_key_id_env == "POST_RELAY_R2_ACCESS_KEY_ID"
     assert config.r2_staging.secret_access_key_env == "POST_RELAY_R2_SECRET_ACCESS_KEY"
     assert config.r2_staging.prefix == "post-relay/staging"
+
+
+def test_pipeline_config_loads_lightroom_settings(tmp_path: Path):
+    config_path = tmp_path / "photo_sources.yaml"
+    config_path.write_text(
+        """
+photo_sources:
+  - name: local-processed-2025
+    root: /Users/andrewlee/Pictures/2025 Photos/Processed
+lightroom:
+  default_catalog: ~/Pictures/Lightroom/Main.lrcat
+  default_collection: IG-Queue
+  watch_interval_seconds: 60
+  allow_locked_catalog_read: false
+""".strip()
+    )
+
+    config = load_config(config_path)
+
+    assert config.lightroom.default_catalog == Path("~/Pictures/Lightroom/Main.lrcat").expanduser()
+    assert config.lightroom.default_collection == "IG-Queue"
+    assert config.lightroom.watch_interval_seconds == 60
+    assert config.lightroom.allow_locked_catalog_read is False

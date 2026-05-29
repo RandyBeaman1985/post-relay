@@ -1,4 +1,5 @@
 from pathlib import Path
+import subprocess
 
 import pytest
 from PIL import Image
@@ -222,6 +223,37 @@ def test_render_review_artifacts_allows_single_media_crop_without_selection_proc
     assert Path(package.crop_contact_sheet_path).is_file()
 
 
+def test_render_review_artifacts_generates_reel_thumbnail_for_single_video_draft(tmp_path: Path):
+    root = tmp_path / "processed"
+    folder = root / "2025" / "tokyo-reel"
+    folder.mkdir(parents=True)
+    video_path = folder / "tokyo-night.mp4"
+    _make_test_video(video_path, duration_seconds=4, size="720x1280")
+
+    connection = connect_db(tmp_path / "post_relay.sqlite")
+    initialize_db(connection)
+    config = PostRelayConfig(
+        photo_sources=[PhotoSource(name="processed", root=root, source_type="processed_folder")]
+    )
+    index_photo_sources(connection, config)
+    build_candidate_groups(connection)
+    candidate = list_candidate_groups(connection)[0]
+    draft = create_draft_from_candidate(connection, candidate.id)
+    artifact_config = ReviewArtifactsConfig(root=tmp_path / "review_artifacts")
+
+    package = render_review_artifacts_for_draft(connection, draft.id, artifact_config, stage="crop")
+
+    assert package.crop_contact_sheet_path is not None
+    assert Path(package.crop_contact_sheet_path).is_file()
+    assert len(package.thumbnails) == 1
+    assert Path(package.thumbnails[0].local_path).is_file()
+    reel_thumb = artifact_config.root / f"draft-{draft.id}" / "reel_thumbs" / "01-tokyo-night.jpg"
+    assert reel_thumb.is_file()
+    with Image.open(reel_thumb) as image:
+        assert image.width > 0
+        assert image.height > 0
+
+
 def test_render_review_artifacts_blocks_all_stage_from_skipping_selection(tmp_path: Path):
     connection, draft, _source_paths = _build_image_fixture_draft(tmp_path)
     artifact_config = ReviewArtifactsConfig(root=tmp_path / "review_artifacts")
@@ -231,6 +263,34 @@ def test_render_review_artifacts_blocks_all_stage_from_skipping_selection(tmp_pa
 
     artifact_dir = artifact_config.root / f"draft-{draft.id}"
     assert not (artifact_dir / "contact-sheet-crop.png").exists()
+
+
+def _make_test_video(path: Path, *, duration_seconds: int, size: str) -> None:
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            f"color=c=black:s={size}:d={duration_seconds}",
+            "-f",
+            "lavfi",
+            "-i",
+            "anullsrc=channel_layout=stereo:sample_rate=44100",
+            "-shortest",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            path.as_posix(),
+        ],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
 
 
 def test_render_review_artifacts_can_render_crop_after_selection_sheet_exists(tmp_path: Path):
@@ -403,3 +463,56 @@ def test_render_review_artifacts_raises_for_missing_draft(tmp_path: Path):
 
     with pytest.raises(DraftNotFound):
         render_review_artifacts_for_draft(connection, 999, ReviewArtifactsConfig(root=tmp_path))
+
+
+def test_cli_review_artifacts_render_passes_inline_preview_path_and_flag(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from typer.testing import CliRunner
+
+    from post_relay.cli import app
+
+    connection, draft, _source_paths = _build_image_fixture_draft(tmp_path)
+    artifact_root = tmp_path / "review_artifacts"
+    config_path = tmp_path / "photo_sources.yaml"
+    config_path.write_text(
+        f"""
+photo_sources:
+  - name: processed
+    root: {(tmp_path / 'processed').as_posix()}
+    source_type: processed_folder
+review_artifacts:
+  root: {artifact_root.as_posix()}
+  thumbnail_max_px: 160
+  contact_sheet_columns: 2
+  mode: local
+""".strip()
+    )
+    connection.close()
+
+    observed: dict[str, object] = {}
+
+    def _fake_render(paths, *, no_inline=False):
+        observed["paths"] = list(paths)
+        observed["no_inline"] = no_inline
+        return []
+
+    monkeypatch.setattr("post_relay.cli.render_inline_file_paths", _fake_render)
+
+    result = CliRunner().invoke(
+        app,
+        [
+            "drafts",
+            "artifacts",
+            "render",
+            "--post-id",
+            str(draft.id),
+            "--config",
+            str(config_path),
+            "--db",
+            str(tmp_path / "post_relay.sqlite"),
+            "--no-inline",
+        ],
+    )
+
+    assert result.exit_code == 0
+    assert observed["paths"] == [(artifact_root / f"draft-{draft.id}" / "contact-sheet-select.png").as_posix()]
+    assert observed["no_inline"] is True

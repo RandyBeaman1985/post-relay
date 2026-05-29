@@ -1,12 +1,25 @@
 from __future__ import annotations
 
+from dataclasses import asdict, replace
 from datetime import datetime, timezone
+import json
 from pathlib import Path
 import secrets
 from typing import Optional
+from urllib.error import URLError
 
 import typer
 
+from post_relay.acceptance_evidence import (
+    build_acceptance_evidence_report,
+    build_acceptance_next_steps_report,
+    build_acceptance_readiness_report,
+    bootstrap_acceptance_local_prerequisites,
+    render_acceptance_evidence_report,
+    render_acceptance_bootstrap_report,
+    render_acceptance_next_steps_report,
+    render_acceptance_readiness_report,
+)
 from post_relay.approvals import (
     DraftNotFound as ApprovalDraftNotFound,
     DraftNotReadyForApproval,
@@ -38,8 +51,36 @@ from post_relay.analytics_feedback import (
     render_media_insight_snapshot,
     render_published_post_snapshot,
 )
+from post_relay.autonomous import (
+    AutonomousModeError,
+    disable_autonomous_mode,
+    enable_autonomous_mode,
+    get_autonomous_config,
+    override_autonomous_decision,
+    render_autonomous_digest,
+    render_autonomous_status,
+    run_autonomous_tick,
+)
+from post_relay.caption_generation import (
+    CaptionGenerationCostCapError,
+    build_caption_generation_benchmark_report,
+    load_caption_generator_settings,
+    render_caption_generation_benchmark,
+    render_caption_generation_benchmark_report,
+    render_caption_generation_history,
+    render_llm_cost_summary,
+    run_caption_generation_benchmark,
+    write_caption_generation_benchmark_report,
+)
 from post_relay.candidates import build_candidate_groups
-from post_relay.config import load_config
+from post_relay.config import PostRelayConfig, load_config
+from post_relay.daemon import (
+    daemon_status_text,
+    generate_or_load_api_key,
+    start_daemon_process,
+    stop_daemon_process,
+)
+from post_relay.daemon import DEFAULT_DAEMON_PORT
 from post_relay.context_questions import (
     DraftNotFound as ContextDraftNotFound,
     generate_context_questions_for_draft,
@@ -86,6 +127,28 @@ from post_relay.guided_draft import (
     InvalidGuidedDraftPackage,
     accept_guided_draft_package,
     build_guided_draft_package,
+    guided_package_from_record,
+)
+from post_relay.hosted_runtime import (
+    bootstrap_hosted_runtime_from_settings,
+    build_hosted_service_health_from_settings,
+    load_hosted_runtime_settings,
+    render_hosted_local_smoke_report,
+    render_hosted_runtime_bootstrap_report,
+    render_hosted_service_health_report,
+    render_hosted_worker_loop_summary,
+    render_hosted_runtime_settings,
+    render_hosted_worker_batch_result,
+    render_hosted_worker_result,
+    run_hosted_local_smoke,
+    run_hosted_publish_worker_batch_from_settings,
+    run_hosted_publish_worker_loop,
+    run_hosted_publish_worker_once_from_settings,
+    serve_hosted_api_from_settings,
+)
+from post_relay.hosted_deployment import (
+    build_hosted_deployment_report,
+    render_hosted_deployment_report,
 )
 from post_relay.final_post_artifacts import render_final_post_preview_artifact
 from post_relay.final_publish_preview import build_final_publish_preview
@@ -95,6 +158,25 @@ from post_relay.location_tags import (
     build_location_candidate_review,
     set_draft_location_tag,
     skip_draft_location_tag,
+)
+from post_relay.lightroom import (
+    LightroomCatalogLocked,
+    LightroomCatalogNotFound,
+    LightroomCollectionNotFound,
+    UnsupportedLightroomCatalog,
+    connect_lightroom_catalog,
+    detect_lightroom_catalogs,
+    disconnect_lightroom_connection,
+    render_lightroom_status,
+    sync_lightroom_connections,
+    watch_lightroom_connections,
+)
+from post_relay.lightroom_plugin import (
+    build_lightroom_plugin_validation_report,
+    install_lightroom_plugin,
+    uninstall_lightroom_plugin,
+    validate_lightroom_plugin_bundle,
+    write_lightroom_plugin_validation_report,
 )
 from post_relay.meta_graph import (
     AccountDiscoveryResult,
@@ -130,10 +212,13 @@ from post_relay.publishing import (
     PublishValidationError,
     UnsupportedPublishDraft,
     execute_carousel_publish_validation,
+    execute_reel_publish_validation,
     execute_single_image_publish_validation,
     prepare_carousel_publish_validation,
+    prepare_reel_publish_validation,
     prepare_single_image_publish_validation,
     resolve_staged_r2_publish_image_urls,
+    write_reel_publish_validation_report,
 )
 from post_relay.opportunity_checks import execute_opportunity_checks, plan_opportunity_checks
 from post_relay.publish_exports import (
@@ -141,6 +226,17 @@ from post_relay.publish_exports import (
     UnsupportedLandscapeTreatment,
     UnsupportedPublishExportProfile,
     render_publish_exports_for_draft,
+)
+from post_relay.publish_destinations import (
+    DEFAULT_DESTINATIONS,
+    DestinationConfigError,
+    build_multi_destination_plan,
+    execute_multi_destination_publish,
+    normalize_destinations,
+    render_publish_attempt_status,
+    resolve_enabled_destinations,
+    set_enabled_destinations,
+    test_destination_credentials,
 )
 from post_relay.post_opportunities import (
     PostOpportunityError,
@@ -154,7 +250,10 @@ from post_relay.post_opportunities import (
     snooze_post_opportunity,
 )
 from post_relay.repository import (
+    get_draft,
     get_library_stats,
+    get_guided_draft_package,
+    list_candidate_group_photo_paths,
     list_active_approvals,
     list_candidate_groups,
     list_context_questions,
@@ -174,12 +273,18 @@ from post_relay.r2_staging_upload import (
     upload_r2_staging_for_draft,
 )
 from post_relay.recommendations import (
+    NO_MUTATION_STATEMENT,
+    clear_recommendation_weight_override,
     record_caption_feedback,
     render_candidate_rankings,
     render_caption_feedback_result,
     render_caption_style_recommendations,
+    render_recommendation_weight_retrain_result,
+    render_recommendation_weights,
     render_schedule_recommendations,
     render_signal_baseline,
+    retrain_recommendation_weights,
+    set_recommendation_weight_override,
 )
 from post_relay.review_artifacts import DraftNotFound as ArtifactDraftNotFound
 from post_relay.review_artifacts import (
@@ -205,6 +310,21 @@ from post_relay.scheduling import (
 )
 from post_relay.setup_doctor import build_setup_doctor_report, render_setup_doctor_report
 from post_relay.setup_wizard import render_setup_wizard_result, run_setup_wizard
+from post_relay.terminal_images import render_inline_file_paths
+from post_relay.tunnel_staging import (
+    ActiveTunnelSessionError,
+    TunnelSessionNotFound,
+    TunnelStartError,
+    execute_due_scheduled_publish_from_tunnel,
+    plan_tunnel_staging_for_draft,
+    preflight_due_scheduled_publish_from_tunnel,
+    resolve_tunnel_publish_image_urls,
+    run_tunnel_smoke_for_draft,
+    start_tunnel_session,
+    stop_tunnel_session,
+    tunnel_status_text,
+    write_tunnel_smoke_report,
+)
 from post_relay.user_goals import (
     get_active_user_goal,
     list_user_goal_versions,
@@ -212,12 +332,36 @@ from post_relay.user_goals import (
     render_user_goal_agent_brief,
     upsert_active_user_goal,
 )
+from post_relay.vision import (
+    benchmark_vision_index,
+    build_candidate_near_duplicate_report,
+    build_vision_status,
+    index_vision_features,
+    prepare_vision_model_assets,
+    render_candidate_near_duplicate_report,
+    render_vision_benchmark_report,
+    render_vision_setup_result,
+    render_vision_status,
+    write_vision_benchmark_report,
+)
+from post_relay.web_review import start_web_review_server, stop_web_review_server, web_review_status
+from post_relay.video_validation import ReelValidationError, extract_reel_thumbnail
 
 app = typer.Typer(help="Post Relay local-first Instagram content workflow.")
 db_app = typer.Typer(help="Database commands.")
 index_app = typer.Typer(help="Media indexing commands.")
 library_app = typer.Typer(help="Library inspection commands.")
+lightroom_app = typer.Typer(help="Lightroom Classic integration commands.")
+lightroom_catalogs_app = typer.Typer(help="Lightroom catalog discovery commands.")
+daemon_app = typer.Typer(help="Local Lightroom ingest daemon commands.")
+hosted_app = typer.Typer(help="Hosted SaaS-shell runtime commands.")
+auto_app = typer.Typer(help="Autonomous draft-loop commands.")
 media_app = typer.Typer(help="User-scoped media awareness commands.")
+vision_app = typer.Typer(help="Local vision-scoring commands.")
+web_app = typer.Typer(help="Local crop/order web review commands.")
+tunnel_app = typer.Typer(help="Self-hosted public URL tunnel commands.")
+destinations_app = typer.Typer(help="Per-platform destination credential commands.")
+publish_app = typer.Typer(help="Cross-platform publish commands.")
 meta_app = typer.Typer(help="Meta Graph validation commands.")
 candidates_app = typer.Typer(help="Candidate post group commands.")
 drafts_app = typer.Typer(help="Post lifecycle commands; records still use the existing drafts CLI namespace.")
@@ -225,16 +369,28 @@ dm_app = typer.Typer(help="Private DM simulation commands.")
 discord_app = typer.Typer(help="Discord DM integration commands.")
 opportunities_app = typer.Typer(help="Local post opportunity commands.")
 analytics_app = typer.Typer(help="Post-publish analytics and feedback commands.")
+acceptance_app = typer.Typer(help="Acceptance evidence audit commands.")
 goals_app = typer.Typer(help="User/agent goal artifact commands.")
 recommendations_app = typer.Typer(help="Local advisory recommendation commands.")
+recommendation_weights_app = typer.Typer(help="Stored learned recommendation weight commands.")
 draft_questions_app = typer.Typer(help="Post context question commands.")
 draft_artifacts_app = typer.Typer(help="Post review artifact commands.")
 draft_final_preview_artifact_app = typer.Typer(help="Post final preview artifact commands.")
 draft_publish_exports_app = typer.Typer(help="Post publish export commands.")
+draft_destinations_app = typer.Typer(help="Per-post destination selection commands.")
 app.add_typer(db_app, name="db")
 app.add_typer(index_app, name="index")
 app.add_typer(library_app, name="library")
+app.add_typer(lightroom_app, name="lightroom")
+app.add_typer(daemon_app, name="daemon")
+app.add_typer(hosted_app, name="hosted")
+app.add_typer(auto_app, name="auto")
 app.add_typer(media_app, name="media")
+app.add_typer(vision_app, name="vision")
+app.add_typer(web_app, name="web")
+app.add_typer(tunnel_app, name="tunnel")
+app.add_typer(destinations_app, name="destinations")
+app.add_typer(publish_app, name="publish")
 app.add_typer(meta_app, name="meta")
 app.add_typer(candidates_app, name="candidates")
 app.add_typer(drafts_app, name="drafts")
@@ -242,12 +398,16 @@ app.add_typer(dm_app, name="dm")
 app.add_typer(discord_app, name="discord")
 app.add_typer(opportunities_app, name="opportunities")
 app.add_typer(analytics_app, name="analytics")
+app.add_typer(acceptance_app, name="acceptance")
 app.add_typer(goals_app, name="goals")
 app.add_typer(recommendations_app, name="recommendations")
+recommendations_app.add_typer(recommendation_weights_app, name="weights")
+lightroom_app.add_typer(lightroom_catalogs_app, name="catalogs")
 drafts_app.add_typer(draft_questions_app, name="questions")
 drafts_app.add_typer(draft_artifacts_app, name="artifacts")
 drafts_app.add_typer(draft_final_preview_artifact_app, name="final-preview-artifact")
 drafts_app.add_typer(draft_publish_exports_app, name="publish-exports")
+drafts_app.add_typer(draft_destinations_app, name="destinations")
 
 DEFAULT_DB_PATH = Path("data/post_relay.sqlite")
 
@@ -347,6 +507,120 @@ def goals_show(db: Path = typer.Option(DEFAULT_DB_PATH, "--db", help="SQLite dat
     typer.echo(render_user_goal(get_active_user_goal(connection)))
 
 
+@auto_app.command("enable")
+def auto_enable(
+    trust_mode: str = typer.Option("draft_and_schedule", "--trust-mode", help="manual, draft_only, draft_and_schedule, or full."),
+    weekly_cap: int = typer.Option(..., "--weekly-cap", min=0, help="Maximum autonomous drafts per rolling 7-day window."),
+    weekly_llm_cost_usd_cap: Optional[float] = typer.Option(None, "--weekly-llm-cost-usd-cap", help="Optional rolling 7-day LLM spend cap."),
+    escalate_on: list[str] = typer.Option([], "--escalate-on", help="Comma-separated or repeated escalation triggers."),
+    max_concurrent: Optional[int] = typer.Option(None, "--max-concurrent", min=1, help="Optional cap on in-flight autonomous drafts."),
+    config_path: Path = typer.Option(Path("config/photo_sources.yaml"), "--config", help="Optional config path for kill-switch defaults."),
+    env_file: Optional[Path] = typer.Option(Path(".env"), "--env-file", help="Private .env file path."),
+    db: Path = typer.Option(DEFAULT_DB_PATH, "--db", help="SQLite database path."),
+) -> None:
+    """Enable autonomous drafting with explicit caps and escalation triggers."""
+    if trust_mode.strip().lower() != "manual":
+        settings = load_caption_generator_settings(env_file)
+        if not settings.api_key:
+            raise typer.BadParameter(
+                "POST_RELAY_ANTHROPIC_API_KEY is required before enabling autonomous mode.",
+                param_hint="--env-file",
+            )
+    connection = connect_db(db)
+    initialize_db(connection)
+    loaded_config = _load_config_or_default(config_path)
+    try:
+        saved = enable_autonomous_mode(
+            connection,
+            trust_mode=trust_mode,
+            weekly_cap=weekly_cap,
+            weekly_llm_cost_usd_cap=weekly_llm_cost_usd_cap,
+            escalation_triggers=escalate_on,
+            max_concurrent=max_concurrent,
+        )
+    except AutonomousModeError as error:
+        raise typer.BadParameter(str(error)) from error
+    typer.echo("Autonomous mode active.")
+    typer.echo(render_autonomous_status(connection, config=saved, app_config=loaded_config))
+
+
+@auto_app.command("status")
+def auto_status(
+    config_path: Path = typer.Option(Path("config/photo_sources.yaml"), "--config", help="Optional config path for kill-switch defaults."),
+    now: Optional[str] = typer.Option(None, "--now", help="Optional ISO timestamp for deterministic status windows."),
+    db: Path = typer.Option(DEFAULT_DB_PATH, "--db", help="SQLite database path."),
+) -> None:
+    """Show the current autonomous-mode configuration and recent usage."""
+    connection = connect_db(db)
+    initialize_db(connection)
+    typer.echo(render_autonomous_status(connection, config=get_autonomous_config(connection), app_config=_load_config_or_default(config_path), now=now))
+
+
+@auto_app.command("disable")
+def auto_disable(
+    db: Path = typer.Option(DEFAULT_DB_PATH, "--db", help="SQLite database path."),
+) -> None:
+    """Disable autonomous mode without mutating in-flight drafts."""
+    connection = connect_db(db)
+    initialize_db(connection)
+    saved = disable_autonomous_mode(connection)
+    typer.echo("Autonomous mode disabled.")
+    typer.echo(f"Trust mode: {saved.trust_mode}")
+
+
+@auto_app.command("tick")
+def auto_tick(
+    config_path: Path = typer.Option(Path("config/photo_sources.yaml"), "--config", help="Optional config path for autonomous defaults."),
+    env_file: Optional[Path] = typer.Option(Path(".env"), "--env-file", help="Private .env file path."),
+    now: Optional[str] = typer.Option(None, "--now", help="Optional ISO timestamp for deterministic testing."),
+    db: Path = typer.Option(DEFAULT_DB_PATH, "--db", help="SQLite database path."),
+) -> None:
+    """Run one autonomous drafting cycle with no publish execution."""
+    connection = connect_db(db)
+    initialize_db(connection)
+    try:
+        result = run_autonomous_tick(
+            connection,
+            app_config=_load_config_or_default(config_path),
+            env_file=env_file,
+            now=now,
+        )
+    except AutonomousModeError as error:
+        raise typer.BadParameter(str(error)) from error
+    typer.echo(result.to_text())
+
+
+@auto_app.command("digest")
+def auto_digest(
+    since: str = typer.Option("7d", "--since", help="Rolling digest window such as 7d or 24h."),
+    now: Optional[str] = typer.Option(None, "--now", help="Optional ISO timestamp for deterministic testing."),
+    db: Path = typer.Option(DEFAULT_DB_PATH, "--db", help="SQLite database path."),
+) -> None:
+    """Render a readable summary of recent autonomous actions."""
+    connection = connect_db(db)
+    initialize_db(connection)
+    try:
+        typer.echo(render_autonomous_digest(connection, since=since, now=now))
+    except AutonomousModeError as error:
+        raise typer.BadParameter(str(error), param_hint="--since") from error
+
+
+@auto_app.command("override")
+def auto_override(
+    decision_id: int = typer.Option(..., "--decision-id", help="Autonomous decision id to mark as human-overridden."),
+    reason: str = typer.Option(..., "--reason", help="Reason the human overrode this decision."),
+    db: Path = typer.Option(DEFAULT_DB_PATH, "--db", help="SQLite database path."),
+) -> None:
+    """Record a human override note against one autonomous decision."""
+    connection = connect_db(db)
+    initialize_db(connection)
+    try:
+        decision = override_autonomous_decision(connection, decision_id, reason=reason)
+    except AutonomousModeError as error:
+        raise typer.BadParameter(str(error)) from error
+    typer.echo(f"Marked autonomous decision #{decision.id} as human-overridden.")
+
+
 @goals_app.command("agent-brief")
 def goals_agent_brief(db: Path = typer.Option(DEFAULT_DB_PATH, "--db", help="SQLite database path.")) -> None:
     """Render a compact active-goal brief for future agent recommendations."""
@@ -370,12 +644,46 @@ def recommendations_candidates(
     limit: int = typer.Option(10, "--limit", min=1, help="Maximum number of candidate groups to rank."),
     include_used: bool = typer.Option(False, "--include-used", help="Show previously used media for audit or intentional reuse."),
     user_key: str = typer.Option("default", "--user-key", help="User/account memory scope for media awareness."),
+    config: Optional[Path] = typer.Option(None, "--config", help="Optional config file; honors vision.enabled when provided."),
+    no_vision: bool = typer.Option(False, "--no-vision", help="Ignore stored vision scores for this ranking run."),
     db: Path = typer.Option(DEFAULT_DB_PATH, "--db", help="SQLite database path."),
 ) -> None:
     """Rank candidate groups using deterministic local advisory signals."""
     connection = connect_db(db)
     initialize_db(connection)
-    typer.echo(render_candidate_rankings(connection, limit=limit, include_used=include_used, user_key=user_key))
+    vision_enabled = not no_vision
+    if config is not None:
+        vision_enabled = vision_enabled and load_config(config).vision.enabled
+    typer.echo(
+        render_candidate_rankings(
+            connection,
+            limit=limit,
+            include_used=include_used,
+            user_key=user_key,
+            vision_enabled=vision_enabled,
+        )
+    )
+
+
+@recommendations_app.command("retrain")
+def recommendations_retrain(
+    target_metric: str = typer.Option("saves_plus_shares", "--target-metric", help="Stored insight metric to learn from."),
+    half_life_days: int = typer.Option(90, "--half-life-days", min=1, help="Recency decay half-life in days."),
+    min_total_samples: int = typer.Option(10, "--min-total-samples", min=1, help="Minimum published posts required before learning overrides priors."),
+    confidence_threshold_n: int = typer.Option(10, "--confidence-threshold-n", min=1, help="Sample size that reaches full confidence."),
+    db: Path = typer.Option(DEFAULT_DB_PATH, "--db", help="SQLite database path."),
+) -> None:
+    """Retrain deterministic recommendation weights from stored local insights."""
+    connection = connect_db(db)
+    initialize_db(connection)
+    result = retrain_recommendation_weights(
+        connection,
+        target_metric=target_metric,
+        half_life_days=half_life_days,
+        min_total_samples=min_total_samples,
+        confidence_threshold_n=confidence_threshold_n,
+    )
+    typer.echo(render_recommendation_weight_retrain_result(result))
 
 
 @recommendations_app.command("schedule")
@@ -388,6 +696,70 @@ def recommendations_schedule(
     connection = connect_db(db)
     initialize_db(connection)
     typer.echo(render_schedule_recommendations(connection, now=now, limit=limit))
+
+
+@recommendation_weights_app.command("show")
+def recommendation_weights_show(
+    signal: Optional[str] = typer.Option(None, "--signal", help="Optional signal filter, e.g. post_type."),
+    target_metric: str = typer.Option("saves_plus_shares", "--target-metric", help="Stored target metric namespace to inspect."),
+    db: Path = typer.Option(DEFAULT_DB_PATH, "--db", help="SQLite database path."),
+) -> None:
+    """Show stored learned recommendation weights."""
+    connection = connect_db(db)
+    initialize_db(connection)
+    typer.echo(render_recommendation_weights(connection, signal=signal, target_metric=target_metric))
+
+
+@recommendation_weights_app.command("override")
+def recommendation_weights_override(
+    signal: str = typer.Option(..., "--signal", help="Signal to override, e.g. hour_of_day."),
+    bucket: str = typer.Option(..., "--bucket", help="Bucket value to override, e.g. 9."),
+    weight: float = typer.Option(..., "--weight", help="Manual weight in the learned range -2.0 to 2.0."),
+    note: str = typer.Option(..., "--note", help="Short operator note explaining the override."),
+    overridden_by: Optional[str] = typer.Option(None, "--overridden-by", help="Operator name for audit context."),
+    target_metric: str = typer.Option("saves_plus_shares", "--target-metric", help="Stored target metric namespace to override."),
+    db: Path = typer.Option(DEFAULT_DB_PATH, "--db", help="SQLite database path."),
+) -> None:
+    """Persist a manual recommendation-weight override."""
+    connection = connect_db(db)
+    initialize_db(connection)
+    record = set_recommendation_weight_override(
+        connection,
+        signal=signal,
+        bucket=bucket,
+        weight=weight,
+        note=note,
+        overridden_by=overridden_by,
+        target_metric=target_metric,
+    )
+    typer.echo(
+        f"Stored recommendation weight override: {record.signal} {record.bucket} = {record.weight:.2f} "
+        f"(confidence {record.confidence:.2f}, n={record.sample_size})"
+    )
+    typer.echo(NO_MUTATION_STATEMENT)
+
+
+@recommendation_weights_app.command("clear-override")
+def recommendation_weights_clear_override(
+    signal: str = typer.Option(..., "--signal", help="Signal whose override should be cleared."),
+    bucket: str = typer.Option(..., "--bucket", help="Bucket value whose override should be cleared."),
+    target_metric: str = typer.Option("saves_plus_shares", "--target-metric", help="Stored target metric namespace to clear."),
+    db: Path = typer.Option(DEFAULT_DB_PATH, "--db", help="SQLite database path."),
+) -> None:
+    """Clear a manual recommendation-weight override and restore computed weight rows."""
+    connection = connect_db(db)
+    initialize_db(connection)
+    cleared = clear_recommendation_weight_override(
+        connection,
+        signal=signal,
+        bucket=bucket,
+        target_metric=target_metric,
+    )
+    if cleared:
+        typer.echo(f"Cleared recommendation weight override for {signal} {bucket}.")
+    else:
+        typer.echo(f"No recommendation weight override was stored for {signal} {bucket}.")
+    typer.echo(NO_MUTATION_STATEMENT)
 
 
 
@@ -474,6 +846,453 @@ def library_stats(
             typer.echo(f"  {year_label}: {count}")
 
 
+@lightroom_catalogs_app.command("list")
+def lightroom_catalogs_list() -> None:
+    """Discover Lightroom Classic catalogs in common local folders."""
+    catalogs = detect_lightroom_catalogs()
+    if not catalogs:
+        typer.echo("No Lightroom catalogs found.")
+        return
+    for catalog in catalogs:
+        schema_text = f" (schema {catalog.schema_version})" if catalog.schema_version else ""
+        typer.echo(f"{catalog.path.as_posix()}{schema_text}")
+
+
+@tunnel_app.command("start")
+def tunnel_start(
+    db: Path = typer.Option(DEFAULT_DB_PATH, "--db", help="SQLite database path used for the tunnel lockfile."),
+    port: Optional[int] = typer.Option(None, "--port", help="Optional localhost port for the media server."),
+    provider: Optional[str] = typer.Option(None, "--provider", help="Optional tunnel provider override: cloudflared or ngrok."),
+) -> None:
+    """Launch a local media server and cloudflared tunnel."""
+    try:
+        session = start_tunnel_session(db_path=db, requested_port=port, provider=provider)
+    except ActiveTunnelSessionError as error:
+        raise typer.BadParameter(str(error)) from error
+    except TunnelStartError as error:
+        typer.echo(str(error))
+        raise typer.Exit(code=4) from error
+    typer.echo(f"Tunnel active: {session.public_url_prefix}")
+    typer.echo(f"Media server: http://127.0.0.1:{session.port}")
+
+
+@tunnel_app.command("status")
+def tunnel_status(
+    db: Path = typer.Option(DEFAULT_DB_PATH, "--db", help="SQLite database path used for the tunnel lockfile."),
+) -> None:
+    """Show active tunnel session status."""
+    typer.echo(tunnel_status_text(db_path=db))
+
+
+@tunnel_app.command("stop")
+def tunnel_stop(
+    db: Path = typer.Option(DEFAULT_DB_PATH, "--db", help="SQLite database path used for the tunnel lockfile."),
+) -> None:
+    """Stop the active local tunnel session."""
+    if stop_tunnel_session(db_path=db):
+        typer.echo("Tunnel stopped.")
+        return
+    typer.echo("No active tunnel session.")
+
+
+@tunnel_app.command("smoke")
+def tunnel_smoke(
+    draft_id: int = typer.Option(..., "--post-id", "--draft-id", help="Post id to bind and fetch through the tunnel."),
+    db: Path = typer.Option(DEFAULT_DB_PATH, "--db", help="SQLite database path used for the tunnel session."),
+    port: Optional[int] = typer.Option(None, "--port", help="Optional localhost port for the media server."),
+    provider: Optional[str] = typer.Option(None, "--provider", help="Optional tunnel provider override: cloudflared or ngrok."),
+    json_out: Optional[Path] = typer.Option(None, "--json-out", help="Optional JSON artifact path for smoke evidence."),
+) -> None:
+    """Start a real tunnel session, fetch one signed media URL, and render AC6.1 evidence."""
+    connection = connect_db(db)
+    initialize_db(connection)
+    try:
+        report = run_tunnel_smoke_for_draft(
+            connection,
+            draft_id,
+            db_path=db,
+            provider=provider,
+            requested_port=port,
+        )
+    except (TunnelStartError, ActiveTunnelSessionError, TunnelSessionNotFound, PublishDraftNotFound) as error:
+        raise typer.BadParameter(str(error)) from error
+    except URLError as error:
+        raise typer.BadParameter(str(error)) from error
+    typer.echo(report.to_text())
+    if json_out is not None:
+        artifact_path = write_tunnel_smoke_report(report, json_out)
+        typer.echo(f"Smoke JSON written to {artifact_path.as_posix()}")
+
+
+@destinations_app.command("test")
+def destinations_test(
+    destinations: list[str] = typer.Option(
+        list(DEFAULT_DESTINATIONS),
+        "--destinations",
+        help="Comma-separated or repeated destination names.",
+    ),
+    env_file: Optional[Path] = typer.Option(Path(".env"), "--env-file", help="Private .env file path."),
+) -> None:
+    """Validate configured destination credentials with read-only calls."""
+    try:
+        report = test_destination_credentials(destinations=normalize_destinations(destinations), env_file=env_file)
+    except DestinationConfigError as error:
+        raise typer.BadParameter(str(error), param_hint="--destinations") from error
+    typer.echo(report.to_text())
+
+
+@publish_app.command("destinations")
+def publish_destinations(
+    draft_id: int = typer.Option(..., "--post-id", "--draft-id", help="Ready-to-publish post id (legacy --draft-id alias)."),
+    from_tunnel: bool = typer.Option(False, "--from-tunnel", help="Use active tunnel URLs for Meta/Threads destinations."),
+    from_staged_r2: bool = typer.Option(False, "--from-staged-r2", help="Use uploaded staged R2 URLs for Meta/Threads destinations."),
+    config_path: Path = typer.Option(Path("config/photo_sources.yaml"), "--config", help="Photo source and R2 staging config path."),
+    db: Path = typer.Option(DEFAULT_DB_PATH, "--db", help="SQLite database path."),
+    env_file: Optional[Path] = typer.Option(Path(".env"), "--env-file", help="Private .env file path."),
+    execute: bool = typer.Option(False, "--execute", help="Actually publish to all enabled destinations."),
+    now: Optional[str] = typer.Option(None, "--now", help="Override current time for deterministic schedule enforcement checks."),
+) -> None:
+    """Preflight or publish to every enabled destination for a post."""
+    connection = connect_db(db)
+    initialize_db(connection)
+    try:
+        if not execute:
+            plan = build_multi_destination_plan(
+                connection,
+                draft_id,
+                db_path=db,
+                config_path=config_path,
+                env_file=env_file,
+                from_tunnel=from_tunnel,
+                from_staged_r2=from_staged_r2,
+            )
+            typer.echo(plan.to_text())
+            return
+        result = execute_multi_destination_publish(
+            connection,
+            draft_id,
+            db_path=db,
+            config_path=config_path,
+            env_file=env_file,
+            from_tunnel=from_tunnel,
+            from_staged_r2=from_staged_r2,
+            now=now,
+        )
+    except (
+        DestinationConfigError,
+        DraftNotReadyForImagePublish,
+        PublishDraftNotFound,
+        PublishValidationError,
+        R2StagingConfigError,
+        ScheduledPublishNotReady,
+        UnsupportedPublishDraft,
+    ) as error:
+        raise typer.BadParameter(str(error), param_hint="--post-id") from error
+    typer.echo(result.to_text())
+
+
+@publish_app.command("status")
+def publish_status(
+    draft_id: int = typer.Option(..., "--post-id", "--draft-id", help="Post id (legacy --draft-id alias)."),
+    db: Path = typer.Option(DEFAULT_DB_PATH, "--db", help="SQLite database path."),
+) -> None:
+    """Show the latest recorded publish attempt per destination."""
+    connection = connect_db(db)
+    initialize_db(connection)
+    typer.echo(render_publish_attempt_status(connection, draft_id))
+
+
+@lightroom_app.command("connect")
+def lightroom_connect(
+    catalog: Path = typer.Option(..., "--catalog", help="Absolute path to a Lightroom Classic .lrcat file."),
+    collection: str = typer.Option(..., "--collection", help="Collection name to sync into Post Relay."),
+    config_path: Path = typer.Option(Path("config/photo_sources.yaml"), "--config", help="Optional config path for Lightroom safety defaults."),
+    db: Path = typer.Option(DEFAULT_DB_PATH, "--db", help="SQLite database path."),
+) -> None:
+    """Connect a Lightroom catalog/collection pair and perform the first sync."""
+    loaded_config = _load_config_or_default(config_path)
+    connection = connect_db(db)
+    initialize_db(connection)
+    try:
+        record, result = connect_lightroom_catalog(
+            connection,
+            catalog_path=catalog,
+            collection_name=collection,
+            allow_locked_catalog_read=loaded_config.lightroom.allow_locked_catalog_read,
+        )
+    except LightroomCatalogLocked as error:
+        typer.echo(str(error))
+        raise typer.Exit(code=2) from error
+    except (LightroomCatalogNotFound, LightroomCollectionNotFound, UnsupportedLightroomCatalog) as error:
+        raise typer.BadParameter(str(error)) from error
+    typer.echo(
+        f"Connected Lightroom catalog {record.catalog_path} to collection {record.collection_name} as connection #{record.id}."
+    )
+    typer.echo(result.to_text())
+
+
+@lightroom_app.command("sync")
+def lightroom_sync(
+    connection_id: Optional[int] = typer.Option(None, "--connection-id", help="Optional single Lightroom connection id to sync."),
+    config_path: Path = typer.Option(Path("config/photo_sources.yaml"), "--config", help="Optional config path for Lightroom safety defaults."),
+    db: Path = typer.Option(DEFAULT_DB_PATH, "--db", help="SQLite database path."),
+) -> None:
+    """Sync active Lightroom connections into the local Post Relay index."""
+    loaded_config = _load_config_or_default(config_path)
+    connection = connect_db(db)
+    initialize_db(connection)
+    try:
+        results = sync_lightroom_connections(
+            connection,
+            connection_id=connection_id,
+            allow_locked_catalog_read=loaded_config.lightroom.allow_locked_catalog_read,
+        )
+    except LightroomCatalogLocked as error:
+        typer.echo(str(error))
+        raise typer.Exit(code=2) from error
+    except (LightroomCatalogNotFound, LightroomCollectionNotFound, UnsupportedLightroomCatalog) as error:
+        raise typer.BadParameter(str(error)) from error
+    if not results:
+        typer.echo("No active Lightroom connections to sync.")
+        return
+    for result in results:
+        typer.echo(result.to_text())
+
+
+@lightroom_app.command("status")
+def lightroom_status(
+    db: Path = typer.Option(DEFAULT_DB_PATH, "--db", help="SQLite database path."),
+) -> None:
+    """Show connected Lightroom catalog status."""
+    connection = connect_db(db)
+    initialize_db(connection)
+    typer.echo(render_lightroom_status(connection))
+
+
+@lightroom_app.command("disconnect")
+def lightroom_disconnect(
+    connection_id: int = typer.Option(..., "--connection-id", help="Lightroom connection id to disconnect."),
+    db: Path = typer.Option(DEFAULT_DB_PATH, "--db", help="SQLite database path."),
+) -> None:
+    """Disconnect a Lightroom catalog/collection pair without deleting indexed media."""
+    connection = connect_db(db)
+    initialize_db(connection)
+    disconnect_lightroom_connection(connection, connection_id)
+    typer.echo(f"Disconnected Lightroom connection #{connection_id}.")
+
+
+@lightroom_app.command("watch")
+def lightroom_watch(
+    interval: Optional[int] = typer.Option(None, "--interval", help="Polling interval in seconds; defaults to config value."),
+    config_path: Path = typer.Option(Path("config/photo_sources.yaml"), "--config", help="Optional config path for Lightroom watch defaults."),
+    db: Path = typer.Option(DEFAULT_DB_PATH, "--db", help="SQLite database path."),
+) -> None:
+    """Poll active Lightroom connections while the catalog is safe to read."""
+    loaded_config = _load_config_or_default(config_path)
+    connection = connect_db(db)
+    initialize_db(connection)
+    watch_interval = interval or loaded_config.lightroom.watch_interval_seconds
+    try:
+        watch_lightroom_connections(
+            connection,
+            interval_seconds=watch_interval,
+            allow_locked_catalog_read=loaded_config.lightroom.allow_locked_catalog_read,
+        )
+    except KeyboardInterrupt:
+        typer.echo("Stopped Lightroom watch.")
+    except LightroomCatalogLocked as error:
+        typer.echo(str(error))
+        raise typer.Exit(code=2) from error
+
+
+@lightroom_app.command("install-plugin")
+def lightroom_install_plugin(
+    modules_dir: Optional[Path] = typer.Option(None, "--modules-dir", help="Optional Lightroom Modules directory override."),
+) -> None:
+    """Install the Lightroom Publish Service plugin bundle."""
+    errors = validate_lightroom_plugin_bundle()
+    if errors:
+        raise typer.BadParameter("; ".join(errors))
+    installed_path = install_lightroom_plugin(modules_dir=modules_dir)
+    typer.echo(f"Installed Lightroom plugin to {installed_path.as_posix()}")
+    typer.echo("Restart Lightroom, then add the Post Relay Publish Service in the Publish Services panel.")
+
+
+@lightroom_app.command("validate-plugin")
+def lightroom_validate_plugin(
+    json_out: Optional[Path] = typer.Option(None, "--json-out", help="Optional JSON artifact path for plugin validation evidence."),
+) -> None:
+    """Validate the checked-in Lightroom plugin bundle before install."""
+    report = build_lightroom_plugin_validation_report()
+    typer.echo(report.to_text())
+    if json_out is not None:
+        artifact_path = write_lightroom_plugin_validation_report(report, json_out)
+        typer.echo(f"Plugin validation JSON written to {artifact_path.as_posix()}")
+    if not report.ok:
+        raise typer.Exit(code=2)
+
+
+@lightroom_app.command("uninstall-plugin")
+def lightroom_uninstall_plugin(
+    modules_dir: Optional[Path] = typer.Option(None, "--modules-dir", help="Optional Lightroom Modules directory override."),
+) -> None:
+    """Remove the Lightroom Publish Service plugin bundle."""
+    removed = uninstall_lightroom_plugin(modules_dir=modules_dir)
+    if removed:
+        typer.echo("Removed Lightroom plugin bundle.")
+    else:
+        typer.echo("Lightroom plugin bundle was not installed.")
+
+
+@daemon_app.command("api-key")
+def daemon_api_key(
+    db: Path = typer.Option(DEFAULT_DB_PATH, "--db", help="SQLite database path."),
+) -> None:
+    """Show or create the daemon API key used by the Lightroom plugin."""
+    typer.echo(generate_or_load_api_key(db_path=db))
+
+
+@daemon_app.command("start")
+def daemon_start(
+    port: int = typer.Option(DEFAULT_DAEMON_PORT, "--port", help="Daemon port."),
+    db: Path = typer.Option(DEFAULT_DB_PATH, "--db", help="SQLite database path."),
+) -> None:
+    """Start the local Lightroom ingest daemon in the background."""
+    try:
+        pid = start_daemon_process(db_path=db, port=port)
+    except RuntimeError as error:
+        raise typer.BadParameter(str(error)) from error
+    typer.echo(f"Daemon running with pid {pid} on http://127.0.0.1:{port}")
+
+
+@daemon_app.command("stop")
+def daemon_stop(
+    db: Path = typer.Option(DEFAULT_DB_PATH, "--db", help="SQLite database path."),
+) -> None:
+    """Stop the local Lightroom ingest daemon."""
+    if stop_daemon_process(db_path=db):
+        typer.echo("Daemon stopped.")
+        return
+    typer.echo("Daemon was not running.")
+
+
+@daemon_app.command("status")
+def daemon_status(
+    db: Path = typer.Option(DEFAULT_DB_PATH, "--db", help="SQLite database path."),
+) -> None:
+    """Show current daemon status."""
+    typer.echo(daemon_status_text(db_path=db))
+
+
+@hosted_app.command("print-config")
+def hosted_print_config(
+    env_file: Optional[Path] = typer.Option(Path(".env"), "--env-file", help="Private .env file path."),
+) -> None:
+    """Render the hosted runtime configuration summary with secrets redacted."""
+    settings = load_hosted_runtime_settings(env_file=env_file)
+    typer.echo(render_hosted_runtime_settings(settings))
+
+
+@hosted_app.command("serve")
+def hosted_serve(
+    env_file: Optional[Path] = typer.Option(Path(".env"), "--env-file", help="Private .env file path."),
+    db: Optional[Path] = typer.Option(None, "--db", help="Optional hosted runtime database override."),
+    host: Optional[str] = typer.Option(None, "--host", help="Optional bind host override."),
+    port: Optional[int] = typer.Option(None, "--port", help="Optional bind port override."),
+) -> None:
+    """Launch the hosted SaaS-shell FastAPI runtime."""
+    settings = load_hosted_runtime_settings(env_file=env_file)
+    overrides: dict[str, object] = {}
+    if db is not None:
+        overrides["db_path"] = db
+    if host is not None:
+        overrides["host"] = host
+    if port is not None:
+        overrides["port"] = port
+    if overrides:
+        settings = replace(settings, **overrides)
+    typer.echo(f"Serving hosted API on http://{settings.host}:{settings.port}")
+    serve_hosted_api_from_settings(settings)
+
+
+@hosted_app.command("doctor")
+def hosted_doctor(
+    env_file: Optional[Path] = typer.Option(Path(".env"), "--env-file", help="Private .env file path."),
+) -> None:
+    """Validate hosted runtime bootstrap dependencies and readiness."""
+    settings = load_hosted_runtime_settings(env_file=env_file)
+    report = build_hosted_service_health_from_settings(settings)
+    typer.echo(render_hosted_service_health_report(report))
+
+
+@hosted_app.command("bootstrap")
+def hosted_bootstrap(
+    env_file: Optional[Path] = typer.Option(Path(".env"), "--env-file", help="Private .env file path."),
+) -> None:
+    """Initialize the hosted runtime database, key metadata, queue, and managed bucket foundation."""
+    settings = load_hosted_runtime_settings(env_file=env_file)
+    report = bootstrap_hosted_runtime_from_settings(settings)
+    typer.echo(render_hosted_runtime_bootstrap_report(report))
+
+
+@hosted_app.command("deployment-check")
+def hosted_deployment_check(
+    compose_file: Path = typer.Option(Path("docker-compose.hosted.yml"), "--compose-file", help="Hosted docker-compose path."),
+) -> None:
+    """Validate the checked-in hosted deployment stack manifest."""
+    report = build_hosted_deployment_report(compose_file)
+    typer.echo(render_hosted_deployment_report(report))
+
+
+@hosted_app.command("smoke-local")
+def hosted_smoke_local(
+    env_file: Optional[Path] = typer.Option(Path(".env"), "--env-file", help="Private .env file path."),
+) -> None:
+    """Run a local-safe hosted signup-to-publish smoke path with a fake publish executor."""
+    settings = load_hosted_runtime_settings(env_file=env_file)
+    report = run_hosted_local_smoke(settings)
+    typer.echo(render_hosted_local_smoke_report(report))
+
+
+@hosted_app.command("worker-once")
+def hosted_worker_once(
+    env_file: Optional[Path] = typer.Option(Path(".env"), "--env-file", help="Private .env file path."),
+) -> None:
+    """Process one due hosted publish attempt using standalone worker runtime settings."""
+    settings = load_hosted_runtime_settings(env_file=env_file)
+    result = run_hosted_publish_worker_once_from_settings(settings)
+    typer.echo(render_hosted_worker_result(result))
+
+
+@hosted_app.command("worker-batch")
+def hosted_worker_batch(
+    max_attempts: int = typer.Option(10, "--max-attempts", min=1, help="Maximum queued publish attempts to process."),
+    env_file: Optional[Path] = typer.Option(Path(".env"), "--env-file", help="Private .env file path."),
+) -> None:
+    """Process a bounded batch of due hosted publish attempts using standalone worker runtime settings."""
+    settings = load_hosted_runtime_settings(env_file=env_file)
+    result = run_hosted_publish_worker_batch_from_settings(settings, max_attempts=max_attempts)
+    typer.echo(render_hosted_worker_batch_result(result))
+
+
+@hosted_app.command("worker-loop")
+def hosted_worker_loop(
+    max_attempts: int = typer.Option(10, "--max-attempts", min=1, help="Maximum queued publish attempts per cycle."),
+    poll_interval_seconds: float = typer.Option(30.0, "--poll-interval-seconds", min=0.01, help="Seconds to sleep between worker cycles."),
+    max_cycles: Optional[int] = typer.Option(None, "--max-cycles", min=1, help="Optional bounded cycle count for tests or controlled runs."),
+    env_file: Optional[Path] = typer.Option(Path(".env"), "--env-file", help="Private .env file path."),
+) -> None:
+    """Continuously process due hosted publish attempts using standalone worker runtime settings."""
+    settings = load_hosted_runtime_settings(env_file=env_file)
+    summary = run_hosted_publish_worker_loop(
+        settings,
+        max_attempts=max_attempts,
+        poll_interval_seconds=poll_interval_seconds,
+        max_cycles=max_cycles,
+    )
+    typer.echo(render_hosted_worker_loop_summary(summary))
+
+
 @media_app.command("mark-used")
 def media_mark_used(
     path: Path = typer.Option(..., "--path", help="Indexed local media path to mark as used."),
@@ -514,6 +1333,139 @@ def media_used_summary(
     except ValueError as error:
         raise typer.BadParameter(str(error)) from error
     typer.echo(render_media_usage_summary(summary))
+
+
+@vision_app.command("setup")
+def vision_setup(
+    model: str = typer.Option("basic_local_v1", "--model", help="Vision model identifier to prepare."),
+    config_path: Path = typer.Option(Path("config/photo_sources.yaml"), "--config", help="Optional config path for vision cache defaults."),
+) -> None:
+    """Prepare local vision model assets."""
+    loaded_config = _load_config_or_default(config_path)
+    try:
+        result = prepare_vision_model_assets(model_id=model, cache_dir=loaded_config.vision.model_cache_dir)
+    except ValueError as error:
+        raise typer.BadParameter(str(error)) from error
+    typer.echo(render_vision_setup_result(result))
+
+
+@vision_app.command("status")
+def vision_status(
+    db: Path = typer.Option(DEFAULT_DB_PATH, "--db", help="SQLite database path."),
+) -> None:
+    """Show local vision coverage without external side effects."""
+    connection = connect_db(db)
+    initialize_db(connection)
+    typer.echo(render_vision_status(build_vision_status(connection)))
+
+
+@vision_app.command("benchmark")
+def vision_benchmark(
+    model: str = typer.Option("basic_local_v1", "--model", help="Vision model identifier to benchmark."),
+    sample_size: int = typer.Option(1000, "--sample-size", min=1, help="Number of photos to benchmark."),
+    config_path: Path = typer.Option(Path("config/photo_sources.yaml"), "--config", help="Optional config path for vision cache defaults."),
+    json_out: Optional[Path] = typer.Option(None, "--json-out", help="Optional JSON artifact path for benchmark evidence."),
+    db: Path = typer.Option(DEFAULT_DB_PATH, "--db", help="SQLite database path."),
+) -> None:
+    """Benchmark local vision indexing throughput and render AC5.2 evidence."""
+    loaded_config = _load_config_or_default(config_path)
+    connection = connect_db(db)
+    initialize_db(connection)
+    try:
+        report = benchmark_vision_index(
+            connection,
+            model_id=model,
+            cache_dir=loaded_config.vision.model_cache_dir,
+            device=loaded_config.vision.device,
+            sample_size=sample_size,
+            near_dup_threshold=loaded_config.vision.near_dup_threshold,
+        )
+    except ValueError as error:
+        raise typer.BadParameter(str(error)) from error
+    typer.echo(render_vision_benchmark_report(report))
+    if json_out is not None:
+        artifact_path = write_vision_benchmark_report(report, json_out)
+        typer.echo(f"Benchmark JSON written to {artifact_path.as_posix()}")
+
+
+@vision_app.command("index")
+def vision_index(
+    model: str = typer.Option("basic_local_v1", "--model", help="Vision model identifier to use for indexing."),
+    threshold: float = typer.Option(0.92, "--threshold", help="Near-duplicate similarity threshold."),
+    photo_id: Optional[int] = typer.Option(None, "--photo-id", help="Optional single photo id to index."),
+    config_path: Path = typer.Option(Path("config/photo_sources.yaml"), "--config", help="Optional config path for vision cache defaults."),
+    db: Path = typer.Option(DEFAULT_DB_PATH, "--db", help="SQLite database path."),
+) -> None:
+    """Compute local vision embeddings and quality scores for indexed photos."""
+    loaded_config = _load_config_or_default(config_path)
+    connection = connect_db(db)
+    initialize_db(connection)
+    try:
+        result = index_vision_features(
+            connection,
+            model_id=model,
+            cache_dir=loaded_config.vision.model_cache_dir,
+            device=loaded_config.vision.device,
+            photo_id=photo_id,
+            force=False,
+            near_dup_threshold=threshold,
+        )
+    except ValueError as error:
+        raise typer.BadParameter(str(error)) from error
+    typer.echo(
+        f"Vision index complete: processed {result.processed_count}, skipped {result.skipped_count}, missing {result.missing_count}."
+    )
+    for warning in result.warnings:
+        typer.echo(f"Warning: {warning}")
+    typer.echo(result.mutation_statement)
+
+
+@vision_app.command("reindex")
+def vision_reindex(
+    model: str = typer.Option("basic_local_v1", "--model", help="Vision model identifier to use for indexing."),
+    threshold: float = typer.Option(0.92, "--threshold", help="Near-duplicate similarity threshold."),
+    photo_id: Optional[int] = typer.Option(None, "--photo-id", help="Optional single photo id to reindex."),
+    config_path: Path = typer.Option(Path("config/photo_sources.yaml"), "--config", help="Optional config path for vision cache defaults."),
+    db: Path = typer.Option(DEFAULT_DB_PATH, "--db", help="SQLite database path."),
+) -> None:
+    """Force a local vision re-index even when source files look unchanged."""
+    loaded_config = _load_config_or_default(config_path)
+    connection = connect_db(db)
+    initialize_db(connection)
+    try:
+        result = index_vision_features(
+            connection,
+            model_id=model,
+            cache_dir=loaded_config.vision.model_cache_dir,
+            device=loaded_config.vision.device,
+            photo_id=photo_id,
+            force=True,
+            near_dup_threshold=threshold,
+        )
+    except ValueError as error:
+        raise typer.BadParameter(str(error)) from error
+    typer.echo(
+        f"Vision reindex complete: processed {result.processed_count}, skipped {result.skipped_count}, missing {result.missing_count}."
+    )
+    for warning in result.warnings:
+        typer.echo(f"Warning: {warning}")
+    typer.echo(result.mutation_statement)
+
+
+@vision_app.command("dedupe")
+def vision_dedupe(
+    candidate_id: int = typer.Option(..., "--candidate-id", help="Candidate group id to inspect for near duplicates."),
+    threshold: float = typer.Option(0.92, "--threshold", help="Near-duplicate similarity threshold."),
+    db: Path = typer.Option(DEFAULT_DB_PATH, "--db", help="SQLite database path."),
+) -> None:
+    """Show near-duplicate pairs inside one candidate group."""
+    connection = connect_db(db)
+    initialize_db(connection)
+    typer.echo(
+        render_candidate_near_duplicate_report(
+            build_candidate_near_duplicate_report(connection, candidate_id=candidate_id, threshold=threshold)
+        )
+    )
 
 
 @analytics_app.command("snapshot")
@@ -689,6 +1641,114 @@ def analytics_follower_fetch(
         typer.echo(render_insights_fetch_error(error, token=token))
         raise typer.Exit(code=1) from error
     typer.echo(render_follower_metric_snapshot(record))
+
+
+@analytics_app.command("llm-cost-summary")
+def analytics_llm_cost_summary(
+    db: Path = typer.Option(DEFAULT_DB_PATH, "--db", help="SQLite database path."),
+) -> None:
+    """Summarize local LLM caption-generation spend."""
+    connection = connect_db(db)
+    initialize_db(connection)
+    typer.echo(render_llm_cost_summary(connection))
+
+
+@analytics_app.command("llm-benchmark-report")
+def analytics_llm_benchmark_report(
+    benchmark_run_id: Optional[str] = typer.Option(None, "--benchmark-run-id", help="Optional benchmark run id to summarize."),
+    db: Path = typer.Option(DEFAULT_DB_PATH, "--db", help="SQLite database path."),
+) -> None:
+    """Summarize stored LLM latency and repeated-prompt cache evidence."""
+    connection = connect_db(db)
+    initialize_db(connection)
+    if benchmark_run_id:
+        typer.echo(render_caption_generation_benchmark(build_caption_generation_benchmark_report(connection, benchmark_run_id=benchmark_run_id)))
+        return
+    typer.echo(render_caption_generation_benchmark_report(connection))
+
+
+@analytics_app.command("llm-benchmark-run")
+def analytics_llm_benchmark_run(
+    draft_id: int = typer.Option(..., "--post-id", "--draft-id", help="Post id (legacy --draft-id alias)."),
+    repeats: int = typer.Option(3, "--repeats", min=1, help="Number of repeated generations to run for one prompt."),
+    location_text: Optional[str] = typer.Option(None, "--location", help="Confirmed location/place text."),
+    story_angle: Optional[str] = typer.Option(None, "--story-angle", help="Story or memory to center."),
+    mood: Optional[str] = typer.Option(None, "--mood", help="Caption tone or mood."),
+    audience_hook: Optional[str] = typer.Option(None, "--audience-hook", help="First-line audience hook."),
+    include: Optional[str] = typer.Option(None, "--include", help="Details to include."),
+    avoid: Optional[str] = typer.Option(None, "--avoid", help="Things to avoid."),
+    model: Optional[str] = typer.Option(None, "--model", help="Model alias or exact model id."),
+    style: Optional[str] = typer.Option(None, "--style", help="Optional style override for LLM captions."),
+    max_chars: int = typer.Option(300, "--max-chars", help="Maximum characters per generated caption."),
+    env_file: Optional[Path] = typer.Option(Path(".env"), "--env-file", help="Private .env file path for LLM configuration."),
+    json_out: Optional[Path] = typer.Option(None, "--json-out", help="Optional JSON artifact path for benchmark evidence."),
+    db: Path = typer.Option(DEFAULT_DB_PATH, "--db", help="SQLite database path."),
+) -> None:
+    """Run repeated LLM generations for one prompt and emit AC1/AC2 evidence."""
+    connection = connect_db(db)
+    initialize_db(connection)
+    try:
+        report = run_caption_generation_benchmark(
+            connection,
+            draft_id,
+            repeats=repeats,
+            location_text=location_text,
+            story_angle=story_angle,
+            mood=mood,
+            audience_hook=audience_hook,
+            include=include,
+            avoid=avoid,
+            model=model,
+            style_override=style,
+            max_chars=max_chars,
+            env_file=env_file,
+        )
+    except CaptionGenerationCostCapError as exc:
+        typer.echo(str(exc))
+        raise typer.Exit(code=3) from exc
+    except ValueError as error:
+        raise typer.BadParameter(str(error)) from error
+    typer.echo(render_caption_generation_benchmark(report))
+    if json_out is not None:
+        artifact_path = write_caption_generation_benchmark_report(report, json_out)
+        typer.echo(f"Benchmark JSON written to {artifact_path.as_posix()}")
+
+
+@acceptance_app.command("evidence-status")
+def acceptance_evidence_status(
+    artifact_root: Path = typer.Option(Path("artifacts"), "--artifact-root", help="Root directory containing captured acceptance evidence artifacts."),
+) -> None:
+    """Audit captured local/external acceptance evidence artifacts without mutating state."""
+    report = build_acceptance_evidence_report(artifact_root)
+    typer.echo(render_acceptance_evidence_report(report))
+
+
+@acceptance_app.command("readiness-status")
+def acceptance_readiness_status(
+    project_root: Path = typer.Option(Path("."), "--project-root", help="Project root to inspect for live-proof prerequisites."),
+) -> None:
+    """Audit local prerequisites for capturing the remaining live/external evidence."""
+    report = build_acceptance_readiness_report(project_root)
+    typer.echo(render_acceptance_readiness_report(report))
+
+
+@acceptance_app.command("bootstrap-local")
+def acceptance_bootstrap_local(
+    project_root: Path = typer.Option(Path("."), "--project-root", help="Project root where local acceptance prerequisites should be created."),
+) -> None:
+    """Create non-secret local files and directories needed before capturing live/external evidence."""
+    report = bootstrap_acceptance_local_prerequisites(project_root)
+    typer.echo(render_acceptance_bootstrap_report(report))
+
+
+@acceptance_app.command("next-steps")
+def acceptance_next_steps(
+    project_root: Path = typer.Option(Path("."), "--project-root", help="Project root to inspect for live-proof prerequisites."),
+    artifact_root: Path = typer.Option(Path("artifacts"), "--artifact-root", help="Root directory containing captured acceptance evidence artifacts."),
+) -> None:
+    """Render a prioritized checklist for the remaining readiness and evidence gaps."""
+    report = build_acceptance_next_steps_report(project_root, artifact_root)
+    typer.echo(render_acceptance_next_steps_report(report))
 
 
 @analytics_app.command("insights-fetch")
@@ -952,7 +2012,9 @@ def meta_validate_image_publish(
             connection,
             draft_id,
             image_url=image_url,
+            from_tunnel=False,
             from_staged_r2=from_staged_r2,
+            db_path=db,
             config_path=config_path,
         )
     except (PublishDraftNotFound, UnsupportedPublishDraft, R2StagingConfigError) as error:
@@ -1010,7 +2072,9 @@ def meta_validate_carousel_publish(
             connection,
             draft_id,
             image_urls=image_urls or [],
+            from_tunnel=False,
             from_staged_r2=from_staged_r2,
+            db_path=db,
             config_path=config_path,
         )
     except (PublishDraftNotFound, UnsupportedPublishDraft, R2StagingConfigError) as error:
@@ -1045,6 +2109,95 @@ def meta_validate_carousel_publish(
     typer.echo(result.to_text())
 
 
+@meta_app.command("validate-reel-publish")
+def meta_validate_reel_publish(
+    draft_id: int = typer.Option(..., "--post-id", "--draft-id", help="Ready-to-publish reel post id (legacy --draft-id alias)."),
+    video_url: Optional[str] = typer.Option(None, "--video-url", help="Public HTTPS video URL for Meta reel container creation."),
+    from_tunnel: bool = typer.Option(False, "--from-tunnel", help="Resolve the publish video URL from the active tunnel session."),
+    from_staged_r2: bool = typer.Option(False, "--from-staged-r2", help="Resolve the publish video URL from uploaded R2 staged media records."),
+    config_path: Path = typer.Option(Path("config/photo_sources.yaml"), "--config", help="Photo source and R2 staging config path."),
+    json_out: Optional[Path] = typer.Option(None, "--json-out", help="Optional JSON artifact path for reel publish validation evidence."),
+    db: Path = typer.Option(DEFAULT_DB_PATH, "--db", help="SQLite database path."),
+    env_file: Optional[Path] = typer.Option(Path(".env"), "--env-file", help="Private .env file path."),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Record and print the sanitized plan without calling Meta."),
+    execute: bool = typer.Option(False, "--execute", help="Actually create, poll, and publish through Meta Graph."),
+    now: Optional[str] = typer.Option(None, "--now", help="Override current time for deterministic schedule enforcement checks."),
+    publish_now: bool = typer.Option(False, "--publish-now", help="Explicitly bypass scheduled_for and publish immediately; use only with active-session authorization."),
+) -> None:
+    """Validate a controlled reel publish after explicit publish approval."""
+    connection = connect_db(db)
+    initialize_db(connection)
+    try:
+        resolved_video_url = _resolve_single_publish_image_url(
+            connection,
+            draft_id,
+            image_url=video_url,
+            from_tunnel=from_tunnel,
+            from_staged_r2=from_staged_r2,
+            db_path=db,
+            config_path=config_path,
+        )
+    except (PublishDraftNotFound, UnsupportedPublishDraft, R2StagingConfigError, TunnelSessionNotFound) as error:
+        raise typer.BadParameter(str(error), param_hint="--video-url/--from-tunnel/--from-staged-r2") from error
+    source_mode = "explicit_url"
+    if from_tunnel:
+        source_mode = "tunnel"
+    elif from_staged_r2:
+        source_mode = "staged_r2"
+    validation_run_id = f"reel-validate-{draft_id}-{secrets.token_hex(4)}"
+    generated_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    if dry_run or not execute:
+        try:
+            result = prepare_reel_publish_validation(connection, draft_id, video_url=resolved_video_url)
+        except (PublishDraftNotFound, DraftNotReadyForImagePublish, UnsupportedPublishDraft) as error:
+            raise typer.BadParameter(str(error), param_hint="--post-id") from error
+        result = replace(
+            result,
+            validation_run_id=validation_run_id,
+            source_mode=source_mode,
+            meta_called=False,
+            generated_at=generated_at,
+        )
+        typer.echo(result.to_text())
+        typer.echo("No Meta publishing endpoints were called.")
+        if json_out is not None:
+            artifact_path = write_reel_publish_validation_report(result, json_out)
+            typer.echo(f"Reel validation JSON written to {artifact_path.as_posix()}")
+        return
+
+    try:
+        config = load_meta_graph_config(env_file=env_file)
+    except MetaGraphConfigError as error:
+        raise typer.BadParameter(str(error), param_hint="--env-file") from error
+
+    try:
+        result = execute_reel_publish_validation(
+            connection,
+            draft_id,
+            video_url=resolved_video_url,
+            client=MetaGraphClient(config),
+            now=now,
+            publish_now=publish_now,
+            polling_interval_seconds=5,
+            polling_max_seconds=300,
+        )
+    except (PublishDraftNotFound, DraftNotReadyForImagePublish, UnsupportedPublishDraft) as error:
+        raise typer.BadParameter(str(error), param_hint="--post-id") from error
+    except PublishValidationError as error:
+        raise typer.BadParameter(str(error), param_hint="--env-file") from error
+    result = replace(
+        result,
+        validation_run_id=validation_run_id,
+        source_mode=source_mode,
+        meta_called=True,
+        generated_at=generated_at,
+    )
+    typer.echo(result.to_text())
+    if json_out is not None:
+        artifact_path = write_reel_publish_validation_report(result, json_out)
+        typer.echo(f"Reel validation JSON written to {artifact_path.as_posix()}")
+
+
 @meta_app.command("final-publish-preview")
 def meta_final_publish_preview(
     draft_id: int = typer.Option(..., "--post-id", "--draft-id", help="Ready-to-publish post id (legacy --draft-id alias)."),
@@ -1070,6 +2223,7 @@ def meta_final_publish_preview(
 @meta_app.command("publish-scheduled")
 def meta_publish_scheduled(
     draft_id: int = typer.Option(..., "--post-id", "--draft-id", help="Ready-to-publish scheduled post id (legacy --draft-id alias)."),
+    from_tunnel: bool = typer.Option(False, "--from-tunnel", help="Resolve ordered publish image URLs from a local tunnel session."),
     from_staged_r2: bool = typer.Option(False, "--from-staged-r2", help="Resolve ordered publish image URLs from uploaded R2 staged media records."),
     config_path: Path = typer.Option(Path("config/photo_sources.yaml"), "--config", help="Photo source and R2 staging config path."),
     db: Path = typer.Option(DEFAULT_DB_PATH, "--db", help="SQLite database path."),
@@ -1078,10 +2232,45 @@ def meta_publish_scheduled(
     now: Optional[str] = typer.Option(None, "--now", help="Override current time for deterministic schedule runner checks."),
 ) -> None:
     """Preflight or execute a due scheduled publish using uploaded staged R2 media."""
-    if not from_staged_r2:
-        raise typer.BadParameter("Scheduled publish runner currently requires --from-staged-r2", param_hint="--from-staged-r2")
+    if from_tunnel and from_staged_r2:
+        raise typer.BadParameter("Use either --from-tunnel or --from-staged-r2, not both")
+    if not from_tunnel and not from_staged_r2:
+        raise typer.BadParameter(
+            "Scheduled publish runner currently requires --from-tunnel or --from-staged-r2",
+            param_hint="--from-tunnel/--from-staged-r2",
+        )
     connection = connect_db(db)
     initialize_db(connection)
+    config = load_config(config_path) if config_path.exists() else PostRelayConfig()
+    if from_tunnel:
+        if not execute:
+            try:
+                result = preflight_due_scheduled_publish_from_tunnel(
+                    connection,
+                    draft_id,
+                    db_path=db,
+                    now=now,
+                )
+            except (ScheduledPublishNotReady, TunnelSessionNotFound) as error:
+                raise typer.BadParameter(str(error), param_hint="--post-id") from error
+            typer.echo(result.to_text())
+            return
+        try:
+            meta_config = load_meta_graph_config(env_file=env_file)
+        except MetaGraphConfigError as error:
+            raise typer.BadParameter(str(error), param_hint="--env-file") from error
+        try:
+            result = execute_due_scheduled_publish_from_tunnel(
+                connection,
+                draft_id,
+                db_path=db,
+                client=MetaGraphClient(meta_config),
+                now=now,
+            )
+        except (ScheduledPublishNotReady, TunnelStartError, ActiveTunnelSessionError) as error:
+            raise typer.BadParameter(str(error), param_hint="--post-id") from error
+        typer.echo(result.to_text())
+        return
     try:
         config = load_config(config_path)
     except R2StagingConfigError as error:
@@ -1829,6 +3018,12 @@ def drafts_preview(
 @drafts_app.command("media-plan")
 def drafts_media_plan(
     draft_id: int = typer.Option(..., "--post-id", "--draft-id", help="Post id (legacy --draft-id alias)."),
+    config_path: Path = typer.Option(
+        Path("config/photo_sources.yaml"),
+        "--config",
+        help="Optional config path used to locate existing review artifacts for inline preview.",
+    ),
+    no_inline: bool = typer.Option(False, "--no-inline", help="Disable inline terminal image previews."),
     db: Path = typer.Option(DEFAULT_DB_PATH, "--db", help="SQLite database path."),
 ) -> None:
     """Print numbered post media for contact-sheet review instructions."""
@@ -1839,6 +3034,7 @@ def drafts_media_plan(
     except MediaSelectionDraftNotFound as error:
         raise typer.BadParameter(str(error), param_hint="--post-id") from error
     typer.echo(plan.to_text())
+    _echo_inline_preview_notes(_existing_review_artifact_paths(draft_id, config_path), no_inline=no_inline)
 
 
 @drafts_app.command("media-edit")
@@ -1892,11 +3088,56 @@ def drafts_crop_feedback(
     typer.echo(result.to_text())
 
 
+@drafts_app.command("review")
+def drafts_review(
+    draft_id: int = typer.Option(..., "--post-id", "--draft-id", help="Post id (legacy --draft-id alias)."),
+    web: bool = typer.Option(False, "--web", help="Launch the local browser-based crop/order review UI."),
+    port: Optional[int] = typer.Option(None, "--port", help="Optional explicit localhost port for the web UI."),
+    force: bool = typer.Option(False, "--force", help="Stop any existing web review session before starting a new one."),
+    open_browser: bool = typer.Option(True, "--open-browser/--no-open-browser", help="Open the default browser automatically."),
+    config_path: Path = typer.Option(Path("config/photo_sources.yaml"), "--config", help="Optional config path for web_ui defaults."),
+    db: Path = typer.Option(DEFAULT_DB_PATH, "--db", help="SQLite database path."),
+) -> None:
+    """Render the text review plan or launch the local web review UI for one post."""
+    connection = connect_db(db)
+    initialize_db(connection)
+    if not web:
+        try:
+            typer.echo(build_draft_media_plan(connection, draft_id).to_text())
+        except MediaSelectionDraftNotFound as error:
+            raise typer.BadParameter(str(error), param_hint="--post-id") from error
+        return
+    if config_path.exists():
+        loaded_config = load_config(config_path)
+        shutdown_grace_seconds = loaded_config.web_ui.shutdown_grace_seconds
+        port_range = loaded_config.web_ui.default_port_range
+    else:
+        shutdown_grace_seconds = 5
+        port_range = (8000, 9000)
+    try:
+        session = start_web_review_server(
+            db_path=db,
+            draft_id=draft_id,
+            port=port,
+            force=force,
+            open_browser=open_browser,
+            shutdown_grace_seconds=shutdown_grace_seconds,
+            port_range=port_range,
+        )
+    except ValueError as error:
+        raise typer.BadParameter(str(error), param_hint="--web/--port/--force") from error
+    typer.echo(f"Web review launched for post #{draft_id} on 127.0.0.1:{session.port}")
+    typer.echo(f"URL: {session.url}")
+    typer.echo("The server binds only to 127.0.0.1 and requires the session token in the URL.")
+    typer.echo(NO_MUTATION_STATEMENT)
+
+
 @draft_final_preview_artifact_app.command("render")
 def drafts_final_preview_artifact_render(
     draft_id: int = typer.Option(..., "--post-id", "--draft-id", help="Post id (legacy --draft-id alias)."),
     ratio: str = typer.Option("4:5", "--ratio", help="Locked preview ratio, e.g. 4:5 or 1:1."),
     config_path: Path = typer.Option(Path("config/photo_sources.yaml"), "--config", help="Photo source and review artifact config path."),
+    no_inline: bool = typer.Option(False, "--no-inline", help="Disable inline terminal image previews."),
     db: Path = typer.Option(DEFAULT_DB_PATH, "--db", help="SQLite database path."),
 ) -> None:
     """Render a local final carousel/post preview artifact without network calls."""
@@ -1910,11 +3151,34 @@ def drafts_final_preview_artifact_render(
             connection,
             draft_id,
             config.review_artifacts,
+            ffmpeg_path=config.video.ffmpeg_path,
+            thumbnail_offset_seconds=config.video.thumbnail_default_offset_seconds,
             ratio=ratio_from_label(ratio),
         )
     except ValueError as error:
         raise typer.BadParameter(str(error), param_hint="--post-id/--ratio") from error
     typer.echo(package.to_text())
+    _echo_inline_preview_notes([package.preview_path], no_inline=no_inline)
+
+
+@web_app.command("status")
+def web_status(
+    db: Path = typer.Option(DEFAULT_DB_PATH, "--db", help="SQLite database path used to resolve the web UI lockfile."),
+) -> None:
+    """Show local web review server status."""
+    typer.echo(web_review_status(db_path=db))
+
+
+@web_app.command("stop")
+def web_stop(
+    db: Path = typer.Option(DEFAULT_DB_PATH, "--db", help="SQLite database path used to resolve the web UI lockfile."),
+) -> None:
+    """Stop the active local web review server if one exists."""
+    if stop_web_review_server(db_path=db):
+        typer.echo("Stopped the active local web review session.")
+    else:
+        typer.echo("No local web review session is active.")
+    typer.echo(NO_MUTATION_STATEMENT)
 
 
 @draft_publish_exports_app.command("render")
@@ -1954,6 +3218,11 @@ def drafts_guided_package_plan(
     audience_hook: Optional[str] = typer.Option(None, "--audience-hook", help="First-line audience hook."),
     include: Optional[str] = typer.Option(None, "--include", help="Details to include."),
     avoid: Optional[str] = typer.Option(None, "--avoid", help="Things to avoid."),
+    engine: str = typer.Option("rule_based", "--engine", help="Caption engine: rule_based or llm."),
+    model: Optional[str] = typer.Option(None, "--model", help="Model alias or exact model id."),
+    style: Optional[str] = typer.Option(None, "--style", help="Optional style override for LLM captions."),
+    max_chars: int = typer.Option(300, "--max-chars", help="Maximum characters per generated caption."),
+    env_file: Optional[Path] = typer.Option(Path(".env"), "--env-file", help="Private .env file path for LLM configuration."),
     db_path: Path = typer.Option(DEFAULT_DB_PATH, "--db", help="SQLite database path."),
 ) -> None:
     connection = connect_db(db_path)
@@ -1968,7 +3237,15 @@ def drafts_guided_package_plan(
             audience_hook=audience_hook,
             include=include,
             avoid=avoid,
+            engine=engine,
+            model=model,
+            style=style,
+            max_chars=max_chars,
+            env_file=env_file,
         )
+    except CaptionGenerationCostCapError as exc:
+        typer.echo(str(exc))
+        raise typer.Exit(code=3) from exc
     except GuidedDraftNotFound as exc:
         raise typer.BadParameter(str(exc)) from exc
     typer.echo(package.to_text())
@@ -1984,25 +3261,91 @@ def drafts_guided_package_accept(
     audience_hook: Optional[str] = typer.Option(None, "--audience-hook", help="First-line audience hook."),
     include: Optional[str] = typer.Option(None, "--include", help="Details to include."),
     avoid: Optional[str] = typer.Option(None, "--avoid", help="Things to avoid."),
+    engine: str = typer.Option("rule_based", "--engine", help="Caption engine: rule_based or llm."),
+    model: Optional[str] = typer.Option(None, "--model", help="Model alias or exact model id."),
+    style: Optional[str] = typer.Option(None, "--style", help="Optional style override for LLM captions."),
+    max_chars: int = typer.Option(300, "--max-chars", help="Maximum characters per generated caption."),
+    env_file: Optional[Path] = typer.Option(Path(".env"), "--env-file", help="Private .env file path for LLM configuration."),
     db_path: Path = typer.Option(DEFAULT_DB_PATH, "--db", help="SQLite database path."),
 ) -> None:
     connection = connect_db(db_path)
     initialize_db(connection)
     try:
-        package = build_guided_draft_package(
-            connection,
-            draft_id,
-            location_text=location_text,
-            story_angle=story_angle,
-            mood=mood,
-            audience_hook=audience_hook,
-            include=include,
-            avoid=avoid,
+        stored_package = get_guided_draft_package(connection, draft_id)
+        package = (
+            guided_package_from_record(stored_package)
+            if stored_package is not None
+            else build_guided_draft_package(
+                connection,
+                draft_id,
+                location_text=location_text,
+                story_angle=story_angle,
+                mood=mood,
+                audience_hook=audience_hook,
+                include=include,
+                avoid=avoid,
+                engine=engine,
+                model=model,
+                style=style,
+                max_chars=max_chars,
+                env_file=env_file,
+            )
         )
         accepted = accept_guided_draft_package(connection, package, caption_index=caption_index)
+    except CaptionGenerationCostCapError as exc:
+        typer.echo(str(exc))
+        raise typer.Exit(code=3) from exc
     except (GuidedDraftNotFound, InvalidGuidedDraftPackage) as exc:
         raise typer.BadParameter(str(exc)) from exc
     typer.echo(accepted.to_text())
+
+
+@drafts_app.command("caption-history")
+def drafts_caption_history(
+    draft_id: int = typer.Option(..., "--post-id", "--draft-id", help="Post id (legacy --draft-id alias)."),
+    db: Path = typer.Option(DEFAULT_DB_PATH, "--db", help="SQLite database path."),
+) -> None:
+    """Show local caption-generation audit history for a post."""
+    connection = connect_db(db)
+    initialize_db(connection)
+    typer.echo(render_caption_generation_history(connection, draft_id))
+
+
+@draft_destinations_app.command("set")
+def drafts_destinations_set(
+    draft_id: int = typer.Option(..., "--post-id", "--draft-id", help="Post id (legacy --draft-id alias)."),
+    destinations: list[str] = typer.Option(
+        ...,
+        "--destinations",
+        help="Comma-separated or repeated destination names.",
+    ),
+    db: Path = typer.Option(DEFAULT_DB_PATH, "--db", help="SQLite database path."),
+) -> None:
+    """Persist the enabled publish destinations for a draft."""
+    connection = connect_db(db)
+    initialize_db(connection)
+    try:
+        saved = set_enabled_destinations(connection, draft_id, destinations=normalize_destinations(destinations))
+    except DestinationConfigError as error:
+        raise typer.BadParameter(str(error), param_hint="--destinations") from error
+    except PublishDraftNotFound as error:
+        raise typer.BadParameter(str(error), param_hint="--post-id") from error
+    typer.echo(f"Saved destinations for post #{draft_id}: {', '.join(saved)}")
+
+
+@draft_destinations_app.command("show")
+def drafts_destinations_show(
+    draft_id: int = typer.Option(..., "--post-id", "--draft-id", help="Post id (legacy --draft-id alias)."),
+    db: Path = typer.Option(DEFAULT_DB_PATH, "--db", help="SQLite database path."),
+) -> None:
+    """Show enabled publish destinations for a draft."""
+    connection = connect_db(db)
+    initialize_db(connection)
+    try:
+        enabled = resolve_enabled_destinations(connection, draft_id)
+    except PublishDraftNotFound as error:
+        raise typer.BadParameter(str(error), param_hint="--post-id") from error
+    typer.echo(f"Enabled destinations for post #{draft_id}: {', '.join(enabled)}")
 
 
 @drafts_app.command("discord-selection-plan")
@@ -2035,6 +3378,7 @@ def drafts_discord_selection_preview(
     target_count: int = typer.Option(..., "--target-count", help="Number of photos Andrew should select."),
     post_type: Optional[str] = typer.Option(None, "--post-type", help="Optional post type: single_image, carousel, or reel."),
     artifact_paths: Optional[list[Path]] = typer.Option(None, "--artifact-path", help="Optional local review artifact path, such as a contact sheet."),
+    no_inline: bool = typer.Option(False, "--no-inline", help="Disable inline terminal image previews."),
     db: Path = typer.Option(DEFAULT_DB_PATH, "--db", help="SQLite database path."),
 ) -> None:
     """Print a dry-run Discord X-from-Y selection payload without sending messages."""
@@ -2053,6 +3397,7 @@ def drafts_discord_selection_preview(
     except InvalidDiscordSelection as error:
         raise typer.BadParameter(str(error), param_hint="--target-count/--post-type") from error
     typer.echo(payload.to_text())
+    _echo_inline_preview_notes(artifact_paths or [], no_inline=no_inline)
 
 
 @drafts_app.command("discord-selection-apply")
@@ -2101,13 +3446,21 @@ def drafts_discord_preview(
 @drafts_app.command("r2-stage-plan")
 def drafts_r2_stage_plan(
     draft_id: int = typer.Option(..., "--post-id", "--draft-id", help="Post id (legacy --draft-id alias)."),
+    from_tunnel: bool = typer.Option(False, "--from-tunnel", help="Plan signed tunnel URLs instead of R2 object URLs."),
     config_path: Path = typer.Option(Path("config/photo_sources.yaml"), "--config", help="Photo source and R2 staging config path."),
     db: Path = typer.Option(DEFAULT_DB_PATH, "--db", help="SQLite database path."),
 ) -> None:
     """Print a no-network R2 staging plan for post media and review artifacts."""
-    config = load_config(config_path)
     connection = connect_db(db)
     initialize_db(connection)
+    if from_tunnel:
+        try:
+            plan = plan_tunnel_staging_for_draft(connection, draft_id, db_path=db)
+        except (TunnelSessionNotFound, PublishDraftNotFound) as error:
+            raise typer.BadParameter(str(error), param_hint="--post-id") from error
+        typer.echo(plan.to_text())
+        return
+    config = load_config(config_path)
     try:
         plan = plan_r2_staging_for_draft(
             connection,
@@ -2406,6 +3759,7 @@ def draft_artifacts_render(
     draft_id: int = typer.Option(..., "--post-id", "--draft-id", help="Post id (legacy --draft-id alias)."),
     config_path: Path = typer.Option(Path("config/photo_sources.yaml"), "--config", help="Photo source and artifact config path."),
     stage: str = typer.Option("select", "--stage", help="Artifact stage to render: select, crop, or all."),
+    no_inline: bool = typer.Option(False, "--no-inline", help="Disable inline terminal image previews."),
     db: Path = typer.Option(DEFAULT_DB_PATH, "--db", help="SQLite database path."),
 ) -> None:
     """Render local thumbnails and staged contact sheets for post review."""
@@ -2419,6 +3773,8 @@ def draft_artifacts_render(
             config.review_artifacts,
             protected_source_roots=[source.root for source in config.photo_sources],
             stage=stage,
+            ffmpeg_path=config.video.ffmpeg_path,
+            thumbnail_offset_seconds=config.video.thumbnail_default_offset_seconds,
         )
     except ArtifactDraftNotFound as error:
         raise typer.BadParameter(str(error), param_hint="--post-id") from error
@@ -2430,6 +3786,42 @@ def draft_artifacts_render(
     except ValueError as error:
         raise typer.BadParameter(str(error), param_hint="--stage") from error
     typer.echo(package.to_text())
+    _echo_inline_preview_notes([package.contact_sheet_path], no_inline=no_inline)
+
+
+@drafts_app.command("reel-thumbnail")
+def drafts_reel_thumbnail(
+    draft_id: int = typer.Option(..., "--post-id", "--draft-id", help="Post id (legacy --draft-id alias)."),
+    config_path: Path = typer.Option(Path("config/photo_sources.yaml"), "--config", help="Photo source and artifact config path."),
+    offset_seconds: Optional[float] = typer.Option(None, "--offset-seconds", help="Thumbnail frame offset in seconds."),
+    db: Path = typer.Option(DEFAULT_DB_PATH, "--db", help="SQLite database path."),
+) -> None:
+    """Extract a local reel thumbnail without any network calls."""
+    config = load_config(config_path)
+    connection = connect_db(db)
+    initialize_db(connection)
+    try:
+        video_path = _resolve_single_reel_source_path(connection, draft_id)
+    except (PublishDraftNotFound, UnsupportedPublishDraft) as error:
+        raise typer.BadParameter(str(error), param_hint="--post-id") from error
+
+    artifact_root = config.review_artifacts.root / f"draft-{draft_id}" / "reel_thumbs"
+    artifact_root.mkdir(parents=True, exist_ok=True)
+    thumbnail_path = artifact_root / f"01-{video_path.stem}.jpg"
+    try:
+        result = extract_reel_thumbnail(
+            video_path,
+            thumbnail_path,
+            offset_seconds=offset_seconds if offset_seconds is not None else config.video.thumbnail_default_offset_seconds,
+            ffmpeg_path=config.video.ffmpeg_path,
+        )
+    except (OSError, ValueError, ReelValidationError) as error:
+        raise typer.BadParameter(str(error), param_hint="--offset-seconds") from error
+
+    typer.echo("Reel Thumbnail")
+    typer.echo(f"Post ID: {draft_id}")
+    typer.echo(f"Video: {video_path.as_posix()}")
+    typer.echo(f"Thumbnail: {result.thumbnail_path.as_posix()} ({result.width}x{result.height})")
 
 
 @draft_questions_app.command("generate")
@@ -2470,14 +3862,18 @@ def _resolve_single_publish_image_url(
     draft_id: int,
     *,
     image_url: Optional[str],
+    from_tunnel: bool,
     from_staged_r2: bool,
+    db_path: Path,
     config_path: Path,
 ) -> str:
     urls = _resolve_publish_image_urls(
         connection,
         draft_id,
         image_urls=[image_url] if image_url else [],
+        from_tunnel=from_tunnel,
         from_staged_r2=from_staged_r2,
+        db_path=db_path,
         config_path=config_path,
     )
     if len(urls) != 1:
@@ -2485,21 +3881,70 @@ def _resolve_single_publish_image_url(
     return urls[0]
 
 
+def _load_config_or_default(config_path: Path) -> PostRelayConfig:
+    if config_path.exists():
+        return load_config(config_path)
+    return PostRelayConfig()
+
+
+def _resolve_single_reel_source_path(connection, draft_id: int) -> Path:
+    draft = get_draft(connection, draft_id)
+    if draft is None:
+        raise PublishDraftNotFound(f"Post {draft_id} was not found")
+    selected_paths = list_candidate_group_photo_paths(connection, draft.candidate_group_id)
+    if len(selected_paths) != 1:
+        raise UnsupportedPublishDraft("Reel thumbnail generation requires exactly one selected video")
+    source_path = Path(selected_paths[0])
+    row = connection.execute(
+        "select media_type from photos where local_file_path = ?",
+        (source_path.as_posix(),),
+    ).fetchone()
+    if row is None or str(row[0] or "") != "video":
+        raise UnsupportedPublishDraft("Reel thumbnail generation requires a selected video file")
+    return source_path
+
+
+def _existing_review_artifact_paths(draft_id: int, config_path: Path) -> list[str]:
+    if not config_path.exists():
+        return []
+    config = load_config(config_path)
+    artifact_root = config.review_artifacts.root / f"draft-{draft_id}"
+    ordered_paths = [
+        artifact_root / "contact-sheet-select.png",
+        artifact_root / "contact-sheet-crop.png",
+        artifact_root / "final-post-preview.png",
+    ]
+    return [path.as_posix() for path in ordered_paths if path.is_file()]
+
+
+def _echo_inline_preview_notes(paths: list[str | Path], *, no_inline: bool) -> None:
+    for note in render_inline_file_paths(paths, no_inline=no_inline):
+        typer.echo(note)
+
+
 def _resolve_publish_image_urls(
     connection,
     draft_id: int,
     *,
     image_urls: list[str],
+    from_tunnel: bool,
     from_staged_r2: bool,
+    db_path: Path,
     config_path: Path,
 ) -> list[str]:
+    if from_tunnel and from_staged_r2:
+        raise UnsupportedPublishDraft("Use either --from-tunnel or --from-staged-r2, not both")
+    if from_tunnel:
+        if image_urls:
+            raise UnsupportedPublishDraft("Use either --from-tunnel or explicit --image-url values, not both")
+        return resolve_tunnel_publish_image_urls(connection, draft_id, db_path=db_path)
     if from_staged_r2:
         if image_urls:
             raise UnsupportedPublishDraft("Use either --from-staged-r2 or explicit --image-url values, not both")
         config = load_config(config_path)
         return resolve_staged_r2_publish_image_urls(connection, draft_id, config.r2_staging)
     if not image_urls:
-        raise UnsupportedPublishDraft("Provide --image-url values or use --from-staged-r2")
+        raise UnsupportedPublishDraft("Provide --image-url values or use --from-tunnel/--from-staged-r2")
     return image_urls
 
 

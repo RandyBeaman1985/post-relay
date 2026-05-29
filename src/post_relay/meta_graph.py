@@ -402,6 +402,29 @@ class MetaGraphClient:
             method="POST",
         )
 
+    def create_reel_container(
+        self,
+        instagram_account_id: str,
+        *,
+        video_url: str,
+        caption: str,
+        share_to_feed: bool = True,
+        thumb_offset: Optional[float] = None,
+    ) -> Mapping[str, Any]:
+        params: dict[str, Any] = {
+            "media_type": "REELS",
+            "video_url": video_url,
+            "caption": caption,
+            "share_to_feed": "true" if share_to_feed else "false",
+        }
+        if thumb_offset is not None:
+            params["thumb_offset"] = str(thumb_offset)
+        return self._request(
+            f"{instagram_account_id}/media",
+            params,
+            method="POST",
+        )
+
     def get_media_container_status(self, container_id: str) -> Mapping[str, Any]:
         return self._request(container_id, {"fields": "id,status_code"})
 

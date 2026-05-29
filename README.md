@@ -15,6 +15,7 @@ Post Relay is experimental and local-first. The current app supports:
 - hook/caption/metadata package planning and acceptance
 - dry-run Discord-style preview and private-DM operating-loop planning
 - optional live-capable Discord DM commands behind environment-provided bot credentials
+- self-hosted tunnel staging for Meta publish flows without R2 credentials
 - guarded Cloudflare R2 staging upload/cleanup for selected publish media
 - official Meta/Facebook Graph read-only validation and guarded single-image/carousel publish validation
 - final Meta-bound publish previews, schedule enforcement, durable final publish approvals, and scriptless unattended publish planning
@@ -30,12 +31,86 @@ Start with the lightest mode that gives you value.
 | --- | --- | --- |
 | Local preview | Scan local processed folders, build candidate posts, render contact sheets, plan copy | No |
 | Connected Meta tester | Validate your own Facebook Page + professional Instagram account through the official Graph path | Yes |
+| Self-hosted tunnel staging | Publish through Meta without configuring an R2 bucket | No account required if `cloudflared` is installed |
 | Self-managed R2 staging | Stage selected publish assets to your own public HTTPS bucket for Meta publishing | Optional |
-| Managed staging | Future beta path where selected media can be staged without each user creating R2 credentials | Paused |
 
 For the full setup guide, see `docs/setup-own-instance.md`.
 
 For the reusable-user product roadmap, see `docs/plans/product-onboarding-roadmap.md`.
+
+## Hosted API shell
+
+The repo now also includes a local FastAPI shell for the PRD 11 hosted path. It is still a local-safe foundation, not a production SaaS stack: account auth, encrypted Meta connection storage, account-scoped media uploads, hosted draft creation/readback, signed asset URLs, hosted publish validation/queueing, optional external publish-queue broker wiring, a config-driven hosted serve path, a checked-in compose/Docker foundation, and a cookie-backed browser shell all work against the local SQLite DB.
+
+For the production-data-layer track, `src/post_relay/db.py` now also includes explicit hosted Postgres schema export/apply helpers, database-target parsing, runtime connection selection for SQLite vs. Postgres, and a lightweight Postgres compatibility wrapper for the hosted API path. `src/post_relay/hosted_runtime.py` now adds env-driven hosted runtime loading, a launchable `post-relay hosted serve` entrypoint, Redis-style publish queue support, an S3-compatible object-store adapter for managed hosted media, a bootstrap path that initializes the hosted DB/key metadata and managed bucket foundation, standalone worker operator paths, a local-safe hosted smoke path that can exercise signup→connect→upload→draft→queue→worker publish with a fake executor, and env-driven AWS-KMS runtime wiring for hosted Meta-token envelopes. `Dockerfile.hosted` plus `docker-compose.hosted.yml` now provide a checked-in local deployment foundation for API, worker, Postgres, Redis, and MinIO. The broader PRD 11 production stack is still incomplete: there is no proven production deployment, external uptime evidence, or real cloud KMS deployment evidence yet.
+
+Current hosted endpoints:
+
+- `GET /api/health/live`
+- `GET /api/health/ready`
+- `GET /api/health/slo-summary`
+- `POST /api/accounts/signup`
+- `POST /api/accounts/login`
+- `POST /api/accounts/logout`
+- `POST /api/accounts/verify-email/request`
+- `POST /api/accounts/verify-email/confirm`
+- `GET /api/account/email-outbox`
+- `GET /api/account/me`
+- `GET /api/connect/meta/oauth-start`
+- `GET /api/onboarding/goal`
+- `PUT /api/onboarding/goal`
+- `POST /api/connect/meta`
+- `GET /api/meta/connections`
+- `GET /api/security/meta-token-keys`
+- `POST /api/security/meta-token-rotate`
+- `POST /api/media/uploads`
+- `GET /api/media/assets`
+- `GET /api/media/assets/{asset_id}`
+- `POST /api/drafts`
+- `GET /api/drafts`
+- `PATCH /api/drafts/{draft_id}`
+- `GET /api/drafts/{draft_id}`
+- `POST /api/drafts/{draft_id}/submit-review`
+- `POST /api/drafts/{draft_id}/approve-content`
+- `POST /api/drafts/{draft_id}/schedule`
+- `POST /api/drafts/{draft_id}/approve-publish`
+- `POST /api/drafts/{draft_id}/publish`
+- `GET /api/drafts/{draft_id}/publish-attempts`
+- `GET /api/publish-attempts`
+- `POST /api/worker/publish/run-once`
+- `POST /api/worker/publish/run-batch`
+- `GET /api/worker/publish/runtime`
+- `GET /api/worker/publish/runs`
+- `GET /api/worker/publish/status`
+- `GET /api/account/export`
+- `DELETE /api/account`
+- `POST /api/billing/webhooks/stripe`
+
+Current hosted browser routes:
+
+- `GET /`
+- `GET /app/login`
+- `GET /app`
+- `GET /app/drafts/{draft_id}`
+
+Current hosted runtime commands:
+
+- `.venv/bin/post-relay hosted print-config --env-file .env`
+- `.venv/bin/post-relay hosted doctor --env-file .env`
+- `.venv/bin/post-relay hosted bootstrap --env-file .env`
+- `.venv/bin/post-relay hosted deployment-check`
+- `.venv/bin/post-relay hosted smoke-local --env-file .env`
+- `.venv/bin/post-relay hosted serve --env-file .env`
+- `.venv/bin/post-relay hosted worker-once --env-file .env`
+- `.venv/bin/post-relay hosted worker-batch --env-file .env --max-attempts 10`
+- `.venv/bin/post-relay hosted worker-loop --env-file .env --max-attempts 10 --poll-interval-seconds 30`
+
+Current hosted deployment artifacts:
+
+- `Dockerfile.hosted`
+- `docker-compose.hosted.yml`
+
+Hosted publish is still local-operator-driven rather than a production SaaS runtime: dry runs validate payloads, `execute=true` queues a publish attempt, and local worker endpoints process due queued attempts against Meta either one at a time (`POST /api/worker/publish/run-once`) or in bounded batches (`POST /api/worker/publish/run-batch`). The hosted app now also has an optional bounded background worker loop that can wake immediately when new publish work is queued, with operator runtime visibility at `GET /api/worker/publish/runtime`. In addition, the hosted runtime now has standalone operator commands for readiness checks, bootstrap/init, one-shot worker execution, bounded batch execution, a long-running polling worker loop, and a local-safe `hosted smoke-local` flow that drives the hosted API end-to-end with a fake publish executor. When a worker operator token is configured, the trigger/runtime endpoints require `X-Worker-Token` while tenant-facing worker status and run history remain account-authenticated. Queued attempts now carry lease-based worker claims so a second worker run skips actively claimed work until the lease expires, and expired claims recover a draft out of stale `posting` back to `ready_to_publish` before retry. The queue path is no longer DB-only: hosted publish attempts can stay on the local queue by default or enqueue onto an external broker client, and the hosted runtime now includes a concrete Redis-style adapter for that broker path. Successful worker runs mark the hosted draft posted, persist the published media id/URL, and delete the staged hosted upload; OAuth-style token failures mark the Meta connection `reauth_required`. Worker executions are now persisted and tenant-visible through `GET /api/worker/publish/runs`, while `GET /api/worker/publish/status` summarizes queued/claimed/due work and whether execution is manual or background-driven. Hosted media storage is no longer hard-wired to the local filesystem: uploads still work locally by default, but the hosted API now has a managed-object-storage provider mode with per-tenant object-key prefixes, signed app download URLs, managed delete-on-publish cleanup, and purge support for account deletion, and the hosted runtime now has an S3-compatible adapter plus bucket-bootstrap path for wiring that storage from environment config. The hosted shell now also includes an email-verification foundation: signup issues a local-safe verification token preview, queues a verification email into a tenant-visible hosted outbox, `/api/accounts/verify-email/request` rotates a fresh token and queues another verification email, `/api/accounts/verify-email/confirm` marks the account verified, and the workflow can be configured to require verification before onboarding, uploads, draft edits, or publishing. `GET /api/account/email-outbox` exposes the local-safe outbox for inspection, while the delivery layer can stay in `local_outbox` mode or attempt immediate provider-backed delivery through Resend or Postmark when configured. Meta connection setup now also has a hosted OAuth path: `GET /api/connect/meta/oauth-start` issues a stateful authorization URL and `POST /api/connect/meta` can complete the callback by exchanging an OAuth code, discovering linked Page/Instagram accounts, and storing the encrypted token without asking the user to paste a raw access token. The hosted shell also exposes unauthenticated liveness/readiness checks at `GET /api/health/live` and `GET /api/health/ready`, plus a rolling availability summary at `GET /api/health/slo-summary`. It tracks active Meta token DEK versions, quarterly-rotation compliance status, per-account token rewrap history, the provider/key-reference metadata used for each encrypted Meta token, the token-envelope algorithm itself, and now a real external-KMS-style envelope path that wraps a per-token root key instead of requiring locally loaded key material for every version. The default envelope remains the existing local-safe PBKDF2/HMAC/XOR scheme, while an optional `libsodium_secretbox_v1` path is available when PyNaCl is installed. The hosted runtime now also supports env-driven AWS KMS client wiring for those external envelope flows instead of requiring direct test-only injection. These security details surface through `GET /api/security/meta-token-keys`, `GET /api/meta/connections`, and `POST /api/security/meta-token-rotate`. The hosted shell also includes a browser-driven signup/login/dashboard/draft-review shell, onboarding-goal storage, explicit draft review/content-approval/schedule/final-approval gates, Stripe-style webhook handling for subscription start/cancel/payment-failed, a 3-day payment-failure grace window before downgrade, tier-based storage/publish/Meta-connection caps, a tenant export endpoint, and 30-day soft-delete scheduling with a purge helper.
 
 ## Quickstart: local preview only
 
@@ -66,10 +141,18 @@ Then run:
 .venv/bin/post-relay drafts create --candidate-id 1 --db data/post_relay.sqlite
 .venv/bin/post-relay drafts preview --post-id 1 --db data/post_relay.sqlite
 .venv/bin/post-relay drafts artifacts render --post-id 1 --stage select --config config/photo_sources.yaml --db data/post_relay.sqlite
+.venv/bin/post-relay drafts reel-thumbnail --post-id 1 --config config/photo_sources.yaml --db data/post_relay.sqlite
 .venv/bin/post-relay drafts media-plan --post-id 1 --db data/post_relay.sqlite
+.venv/bin/post-relay lightroom catalogs list
+.venv/bin/post-relay lightroom connect --catalog ~/Pictures/Lightroom/Main.lrcat --collection IG-Queue --db data/post_relay.sqlite
+.venv/bin/post-relay daemon api-key --db data/post_relay.sqlite
+.venv/bin/post-relay lightroom validate-plugin --json-out artifacts/adobe-plugin-validation.json
+.venv/bin/post-relay lightroom install-plugin
 ```
 
 Generated review artifacts are written under the configured artifact root, usually `data/review_artifacts/`. Source media stays untouched.
+
+On supported TTY terminals (`iTerm2`, `WezTerm`, `kitty`, `Ghostty`), `drafts artifacts render`, `drafts media-plan`, `drafts discord-selection-preview`, and `drafts final-preview-artifact render` now also show the rendered PNG inline while still printing the file path. Use `--no-inline` or `POST_RELAY_NO_INLINE=1` to force the old file-path-only behavior. In `tmux`, Post Relay warns and falls back unless passthrough is configured.
 
 ## Local files
 
@@ -121,23 +204,51 @@ Token extension dry-run and execute path:
 
 Publishing is guarded and uses official Meta/Facebook Graph routes only. Public HTTPS media URLs are required for Meta publish containers; local file paths are not sent directly to Meta.
 
+Reels use the same guarded flow as images/carousels, with local ffprobe validation and ffmpeg thumbnail extraction before any publish call:
+
+```bash
+.venv/bin/post-relay meta validate-reel-publish --post-id 1 --video-url https://example.com/clip.mp4 --dry-run --db data/post_relay.sqlite
+.venv/bin/post-relay meta validate-reel-publish --post-id 1 --from-staged-r2 --config config/photo_sources.yaml --dry-run --db data/post_relay.sqlite
+.venv/bin/post-relay meta validate-reel-publish --post-id 1 --from-tunnel --dry-run --json-out artifacts/reel-validation.json --db data/post_relay.sqlite
+.venv/bin/post-relay meta validate-reel-publish --post-id 1 --video-url https://example.com/clip.mp4 --env-file .env --execute --db data/post_relay.sqlite
+```
+
+`meta validate-reel-publish` now supports `--json-out` so a real tunnel or R2-backed reel publish can leave behind a durable validation artifact with a stable run id, source mode, poll counts, elapsed time, and whether Meta endpoints were actually called.
+
 ## Recommendation-engine direction
 
 Post Relay's next product direction is making the agent smarter rather than adding more staging infrastructure. See `docs/plans/recommendation-engine-roadmap.md` for the current planning baseline. Recommendation work should start from the active local user/agent goal artifact plus auditable signals already present in the system: candidate metadata, folder/year/filename descriptors, selected media order, crop/export readiness, approvals and revisions, scheduled/published payloads, stored read-only insights, and follower-growth summaries.
 
-The local signal baseline command summarizes which recommendation inputs are present, sparse, or missing without making network calls or mutating state. The candidate ranking command then scores candidate groups with deterministic local signals and explains every contribution without creating or changing posts. It now consults user-scoped Media Awareness memory so previously posted, scheduled, queued, or manually excluded images are warned about and penalized by default; use `--include-used` only for audits or intentional reuse. Context question generation reuses explicit draft content plus folder/year descriptors before asking only targeted remaining gaps, such as an accepted freeform location that still needs an optional reviewed Meta Page tag. Schedule-window suggestions surface the existing scheduled queue before recommending another slot. Caption-style recommendations read accepted guided packages, active approvals, published snapshots, stored insight snapshots, and lightweight qualitative caption feedback to advise direction without rewriting saved copy:
+The local signal baseline command summarizes which recommendation inputs are present, sparse, or missing without making network calls or mutating state. The candidate ranking command then scores candidate groups with deterministic local signals and explains every contribution without creating or changing posts. It now consults user-scoped Media Awareness memory so previously posted, scheduled, queued, or manually excluded images are warned about and penalized by default; use `--include-used` only for audits or intentional reuse. Local vision scoring can now index deterministic embeddings plus quality scores, refresh near-duplicate pairs, and feed advisory sharpness/duplicate rationale into candidate ranking. Context question generation reuses explicit draft content plus folder/year descriptors before asking only targeted remaining gaps, such as an accepted freeform location that still needs an optional reviewed Meta Page tag. Schedule-window suggestions surface the existing scheduled queue before recommending another slot. Caption-style recommendations read accepted guided packages, active approvals, published snapshots, stored insight snapshots, and lightweight qualitative caption feedback to advise direction without rewriting saved copy. Stored Meta insights can now be retrained into deterministic per-bucket recommendation weights, with manual overrides that stay local and advisory:
 
 ```bash
+.venv/bin/post-relay tunnel smoke --post-id 1 --provider cloudflared --json-out artifacts/tunnel-smoke.json --db data/post_relay.sqlite
+.venv/bin/post-relay acceptance bootstrap-local --project-root .
+.venv/bin/post-relay acceptance readiness-status --project-root .
+.venv/bin/post-relay acceptance next-steps --project-root . --artifact-root artifacts
+.venv/bin/post-relay acceptance evidence-status --artifact-root artifacts
 .venv/bin/post-relay recommendations signals --db data/post_relay.sqlite
 .venv/bin/post-relay media mark-used --path /path/to/already-posted.jpg --user-key YOUR_NAME --reason "posted before Post Relay" --db data/post_relay.sqlite
 .venv/bin/post-relay media used-summary --user-key YOUR_NAME --db data/post_relay.sqlite
+.venv/bin/post-relay vision status --db data/post_relay.sqlite
+.venv/bin/post-relay vision setup --model vit_b_32 --config config/photo_sources.yaml
+.venv/bin/post-relay vision index --model basic_local_v1 --db data/post_relay.sqlite
+.venv/bin/post-relay vision benchmark --model vit_b_32 --sample-size 1000 --config config/photo_sources.yaml --json-out artifacts/vision-benchmark.json --db data/post_relay.sqlite
+.venv/bin/post-relay vision dedupe --candidate-id 1 --threshold 0.92 --db data/post_relay.sqlite
 .venv/bin/post-relay recommendations candidates --limit 5 --db data/post_relay.sqlite
 .venv/bin/post-relay recommendations candidates --limit 5 --include-used --db data/post_relay.sqlite
+.venv/bin/post-relay recommendations retrain --db data/post_relay.sqlite
+.venv/bin/post-relay recommendations weights show --db data/post_relay.sqlite
+.venv/bin/post-relay recommendations weights override --signal hour_of_day --bucket 9 --weight 0.5 --note "manual override" --db data/post_relay.sqlite
+.venv/bin/post-relay recommendations weights clear-override --signal hour_of_day --bucket 9 --db data/post_relay.sqlite
 .venv/bin/post-relay recommendations schedule --limit 3 --db data/post_relay.sqlite
 .venv/bin/post-relay recommendations caption-style --post-id 1 --db data/post_relay.sqlite
 .venv/bin/post-relay recommendations caption-feedback --post-id 1 --sentiment positive --signal hook_first --note "Hook landed" --reviewed-by YOUR_NAME --db data/post_relay.sqlite
 .venv/bin/post-relay drafts questions generate --post-id 1 --db data/post_relay.sqlite
+.venv/bin/post-relay meta validate-reel-publish --post-id 1 --from-tunnel --dry-run --db data/post_relay.sqlite
 ```
+
+`vision benchmark` now emits a stable benchmark run id plus both the requested device and the effective runtime device, so a captured AC5.2 artifact can prove whether the benchmark actually ran on MPS, CPU, or another accelerator.
 
 The active goal artifact gives the agent a durable north star for proactive suggestions and question reduction:
 
@@ -216,8 +327,13 @@ Common local commands:
 .venv/bin/post-relay drafts media-edit --post-id 1 --lead 3 --keep 1,3,5 --post-type carousel --db data/post_relay.sqlite
 .venv/bin/post-relay drafts artifacts render --post-id 1 --stage crop --config config/photo_sources.yaml --db data/post_relay.sqlite
 .venv/bin/post-relay drafts crop-feedback --post-id 1 --shift 3:B2 --center 5 --tighten 6 --db data/post_relay.sqlite
-.venv/bin/post-relay drafts guided-package-plan --post-id 1 --location "Seoul, South Korea" --story-angle "night market alleys" --mood cinematic --audience-hook "food and light" --db data/post_relay.sqlite
+.venv/bin/post-relay drafts guided-package-plan --post-id 1 --location "Seoul, South Korea" --story-angle "night market alleys" --mood cinematic --audience-hook "food and light" --engine llm --style "more vivid sensory detail" --env-file .env --db data/post_relay.sqlite
 .venv/bin/post-relay drafts guided-package-accept --post-id 1 --caption-index 1 --location "Seoul, South Korea" --story-angle "night market alleys" --mood cinematic --audience-hook "food and light" --db data/post_relay.sqlite
+.venv/bin/post-relay drafts caption-history --post-id 1 --db data/post_relay.sqlite
+.venv/bin/post-relay analytics llm-cost-summary --db data/post_relay.sqlite
+.venv/bin/post-relay analytics llm-benchmark-report --db data/post_relay.sqlite
+.venv/bin/post-relay analytics llm-benchmark-report --benchmark-run-id llm-benchmark-1-abc12345 --db data/post_relay.sqlite
+.venv/bin/post-relay analytics llm-benchmark-run --post-id 1 --repeats 3 --location "Seoul, South Korea" --story-angle "night market alleys" --mood cinematic --audience-hook "food and light" --env-file .env --json-out artifacts/llm-benchmark.json --db data/post_relay.sqlite
 .venv/bin/post-relay drafts location-candidates --post-id 1 --query "Seoul South Korea" --db data/post_relay.sqlite --env-file .env
 .venv/bin/post-relay drafts location-tag-set --post-id 1 --page-id FACEBOOK_PAGE_ID --name "Seoul, Korea" --db data/post_relay.sqlite
 # Or explicitly bypass the Instagram location tag when you intend to publish without one:
@@ -229,6 +345,10 @@ Common local commands:
 .venv/bin/post-relay drafts schedule --post-id 1 --scheduled-for "2026-05-05T09:30:00-07:00" --db data/post_relay.sqlite
 .venv/bin/post-relay drafts approve-publish --post-id 1 --approved-by YOUR_NAME --notes "Final approval" --db data/post_relay.sqlite
 ```
+
+If `POST_RELAY_ANTHROPIC_API_KEY` is present in `.env` or the environment, `drafts guided-package-plan --engine llm` generates three hook-first caption options plus rationale from the active goal and recent published caption voice examples, then records the audit trail locally. If the key is missing or the API fails, Post Relay warns once and falls back to the existing rule-based caption path. `POST_RELAY_LLM_DAILY_USD_CAP` can refuse new LLM generations once the local daily spend threshold is exceeded.
+
+`analytics llm-benchmark-run` now records a session-scoped benchmark run id in the caption-generation audit rows and prints AC1 (`<8s p95`) plus AC2 (`>70%` repeated-prompt cache hits after the first repeat) directly for that run. Use `analytics llm-benchmark-report --benchmark-run-id ...` to revisit one captured run without blending it with older history.
 
 Final publish preview and scheduled publish preflight from staged R2 media:
 
@@ -242,6 +362,18 @@ Execute live Meta publish only when due and explicitly authorized:
 ```bash
 .venv/bin/post-relay meta publish-scheduled --post-id 1 --from-staged-r2 --config config/photo_sources.yaml --db data/post_relay.sqlite --env-file .env --execute
 ```
+
+Tunnel-backed staging avoids R2 entirely when `cloudflared` is installed locally:
+
+```bash
+.venv/bin/post-relay tunnel start --db data/post_relay.sqlite
+.venv/bin/post-relay drafts r2-stage-plan --post-id 1 --from-tunnel --db data/post_relay.sqlite
+.venv/bin/post-relay meta publish-scheduled --post-id 1 --from-tunnel --db data/post_relay.sqlite
+.venv/bin/post-relay meta publish-scheduled --post-id 1 --from-tunnel --db data/post_relay.sqlite --env-file .env --execute
+.venv/bin/post-relay tunnel stop --db data/post_relay.sqlite
+```
+
+The tunnel path serves short-lived signed URLs from a local FastAPI server and is mutually exclusive with `--from-staged-r2`. If `cloudflared` is unavailable, Post Relay prints `brew install cloudflared`. Set `POST_RELAY_TUNNEL_PROVIDER=ngrok` only if you have a local `ngrok` binary and authtoken configured.
 
 ## Safety model
 
@@ -266,3 +398,7 @@ Run tests with:
 ```
 
 Future agents should read `AGENTS.md` and `docs/plans/current-agent-roadmap.md` before changing product behavior. Andrew-specific instance facts and live-operation handoff details belong in agent/operations docs, not in generic onboarding instructions.
+`tunnel smoke` now emits a stable smoke run id plus both the requested provider and the actual provider used by the session, so a captured AC6.1 artifact is more traceable and easier to audit later.
+`acceptance bootstrap-local --project-root .` now creates the non-secret local prerequisites automatically: `.env` from `.env.example`, `config/photo_sources.yaml` from the example config, `data/post_relay.sqlite`, and `artifacts/`.
+`acceptance next-steps --project-root . --artifact-root artifacts` now turns the remaining readiness and evidence gaps into a prioritized operator checklist instead of forcing manual synthesis across multiple reports.
+`acceptance evidence-status --artifact-root artifacts` now audits the structured evidence files for the remaining live/external PRD criteria instead of relying on ad hoc manual inspection.

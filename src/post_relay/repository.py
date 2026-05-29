@@ -20,8 +20,21 @@ class PhotoForCandidate:
     id: int
     source_name: str
     local_file_path: str
+    media_type: str
     source_confidence: float
     inferred_year: Optional[int]
+
+
+@dataclass(frozen=True)
+class LightroomConnectionRecord:
+    id: int
+    catalog_path: str
+    catalog_schema_version: Optional[str]
+    collection_name: str
+    collection_id_local: Optional[int]
+    connected_at: str
+    last_sync_at: Optional[str]
+    status: str
 
 
 @dataclass(frozen=True)
@@ -50,6 +63,11 @@ class CandidateGroupPhotoItemRecord:
     crop_anchor_x: Optional[float] = None
     crop_anchor_y: Optional[float] = None
     crop_tightness: Optional[float] = None
+    crop_box_x: Optional[float] = None
+    crop_box_y: Optional[float] = None
+    crop_box_width: Optional[float] = None
+    crop_box_height: Optional[float] = None
+    crop_aspect_ratio: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -109,11 +127,13 @@ class GuidedDraftPackageRecord:
 class PublishAttemptRecord:
     id: int
     draft_id: int
+    destination: str
     post_type: str
     image_url: Optional[str]
     caption: Optional[str]
     container_id: Optional[str]
     published_media_id: Optional[str]
+    published_url: Optional[str]
     status: str
     status_code: Optional[str]
     status_message: Optional[str]
@@ -134,6 +154,15 @@ class R2StagedObjectRecord:
     staged_at: str
     deleted_at: Optional[str]
     cleanup_reason: Optional[str]
+
+
+@dataclass(frozen=True)
+class PublishDestinationRecord:
+    id: int
+    draft_id: int
+    destination: str
+    enabled: bool
+    platform_specific_config: dict
 
 
 @dataclass(frozen=True)
@@ -184,6 +213,19 @@ class DraftLocationTagRecord:
     source: str
     status: str
     skip_reason: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class MediaCropRecord:
+    id: int
+    draft_id: int
+    photo_id: int
+    aspect_ratio: str
+    x: float
+    y: float
+    width: float
+    height: float
+    updated_at: str
 
 
 @dataclass(frozen=True)
@@ -254,6 +296,7 @@ def upsert_scanned_photo(connection, scanned: ScannedMedia, source_id: int) -> N
             source_name,
             local_file_path,
             source_type,
+            media_type,
             source_confidence,
             inferred_year,
             date_taken,
@@ -261,13 +304,20 @@ def upsert_scanned_photo(connection, scanned: ScannedMedia, source_id: int) -> N
             lens_model,
             width,
             height,
+            duration_ms,
+            codec,
+            bitrate,
+            frame_rate,
+            has_audio,
+            aspect_ratio,
             processed_status
         )
-        values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'processed')
+        values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'processed')
         on conflict(local_file_path) do update set
             source_id = excluded.source_id,
             source_name = excluded.source_name,
             source_type = excluded.source_type,
+            media_type = excluded.media_type,
             source_confidence = excluded.source_confidence,
             inferred_year = excluded.inferred_year,
             date_taken = excluded.date_taken,
@@ -275,6 +325,12 @@ def upsert_scanned_photo(connection, scanned: ScannedMedia, source_id: int) -> N
             lens_model = excluded.lens_model,
             width = excluded.width,
             height = excluded.height,
+            duration_ms = excluded.duration_ms,
+            codec = excluded.codec,
+            bitrate = excluded.bitrate,
+            frame_rate = excluded.frame_rate,
+            has_audio = excluded.has_audio,
+            aspect_ratio = excluded.aspect_ratio,
             indexed_at = current_timestamp
         """,
         (
@@ -282,6 +338,7 @@ def upsert_scanned_photo(connection, scanned: ScannedMedia, source_id: int) -> N
             scanned.source_name,
             scanned.path.as_posix(),
             scanned.source_type,
+            scanned.media_type,
             scanned.source_confidence,
             scanned.inferred_year,
             scanned.date_taken,
@@ -289,8 +346,261 @@ def upsert_scanned_photo(connection, scanned: ScannedMedia, source_id: int) -> N
             scanned.lens_model,
             scanned.width,
             scanned.height,
+            scanned.duration_ms,
+            scanned.codec,
+            scanned.bitrate,
+            scanned.frame_rate,
+            1 if scanned.has_audio else 0 if scanned.has_audio is not None else None,
+            scanned.aspect_ratio,
         ),
     )
+
+
+def upsert_lightroom_connection(
+    connection,
+    *,
+    catalog_path: str,
+    catalog_schema_version: Optional[str],
+    collection_name: str,
+    collection_id_local: Optional[int],
+    status: str = "active",
+) -> LightroomConnectionRecord:
+    connection.execute(
+        """
+        insert into lightroom_connections (
+            catalog_path,
+            catalog_schema_version,
+            collection_name,
+            collection_id_local,
+            status
+        )
+        values (?, ?, ?, ?, ?)
+        on conflict(catalog_path, collection_name) do update set
+            catalog_schema_version = excluded.catalog_schema_version,
+            collection_id_local = excluded.collection_id_local,
+            status = excluded.status
+        """,
+        (
+            catalog_path,
+            catalog_schema_version,
+            collection_name,
+            collection_id_local,
+            status,
+        ),
+    )
+    row = connection.execute(
+        """
+        select id, catalog_path, catalog_schema_version, collection_name,
+               collection_id_local, connected_at, last_sync_at, status
+        from lightroom_connections
+        where catalog_path = ? and collection_name = ?
+        """,
+        (catalog_path, collection_name),
+    ).fetchone()
+    return _lightroom_connection_from_row(row)
+
+
+def list_lightroom_connections(connection, *, status: Optional[str] = None) -> list[LightroomConnectionRecord]:
+    if status is None:
+        rows = connection.execute(
+            """
+            select id, catalog_path, catalog_schema_version, collection_name,
+                   collection_id_local, connected_at, last_sync_at, status
+            from lightroom_connections
+            order by id
+            """
+        ).fetchall()
+    else:
+        rows = connection.execute(
+            """
+            select id, catalog_path, catalog_schema_version, collection_name,
+                   collection_id_local, connected_at, last_sync_at, status
+            from lightroom_connections
+            where status = ?
+            order by id
+            """,
+            (status,),
+        ).fetchall()
+    return [_lightroom_connection_from_row(row) for row in rows]
+
+
+def get_lightroom_connection(connection, connection_id: int) -> Optional[LightroomConnectionRecord]:
+    row = connection.execute(
+        """
+        select id, catalog_path, catalog_schema_version, collection_name,
+               collection_id_local, connected_at, last_sync_at, status
+        from lightroom_connections
+        where id = ?
+        """,
+        (connection_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    return _lightroom_connection_from_row(row)
+
+
+def update_lightroom_connection(
+    connection,
+    connection_id: int,
+    *,
+    last_sync_at: Optional[str] = None,
+    status: Optional[str] = None,
+) -> None:
+    updates: list[str] = []
+    params: list[object] = []
+    if last_sync_at is not None:
+        updates.append("last_sync_at = ?")
+        params.append(last_sync_at)
+    if status is not None:
+        updates.append("status = ?")
+        params.append(status)
+    if not updates:
+        return
+    params.append(connection_id)
+    connection.execute(
+        f"""
+        update lightroom_connections
+        set {", ".join(updates)}
+        where id = ?
+        """,
+        tuple(params),
+    )
+
+
+def disconnect_lightroom_connection(connection, connection_id: int) -> None:
+    connection.execute(
+        "update lightroom_connections set status = 'disconnected' where id = ?",
+        (connection_id,),
+    )
+
+
+def upsert_lightroom_photo(
+    connection,
+    *,
+    lightroom_connection_id: int,
+    lightroom_image_id_local: int,
+    local_file_path: str,
+    source_name: str,
+    inferred_year: Optional[int],
+    media_type: str,
+    processed_status: str,
+) -> None:
+    existing = connection.execute(
+        """
+        select id
+        from photos
+        where lightroom_connection_id = ?
+          and lightroom_image_id_local = ?
+        """,
+        (lightroom_connection_id, lightroom_image_id_local),
+    ).fetchone()
+    if existing is not None:
+        connection.execute(
+            """
+            update photos
+            set source_name = ?,
+                local_file_path = ?,
+                source_type = 'lightroom_collection',
+                media_type = ?,
+                source_confidence = 1.0,
+                inferred_year = ?,
+                processed_status = ?,
+                lightroom_last_seen_at = current_timestamp,
+                lr_removed = 0,
+                indexed_at = current_timestamp
+            where id = ?
+            """,
+            (
+                source_name,
+                local_file_path,
+                media_type,
+                inferred_year,
+                processed_status,
+                int(existing[0]),
+            ),
+        )
+        return
+    connection.execute(
+        """
+        insert into photos (
+            source_name,
+            local_file_path,
+            source_type,
+            media_type,
+            source_confidence,
+            inferred_year,
+            processed_status,
+            lightroom_connection_id,
+            lightroom_image_id_local,
+            lightroom_last_seen_at,
+            lr_removed
+        )
+        values (?, ?, 'lightroom_collection', ?, 1.0, ?, ?, ?, ?, current_timestamp, 0)
+        on conflict(local_file_path) do update set
+            source_name = excluded.source_name,
+            source_type = excluded.source_type,
+            media_type = excluded.media_type,
+            source_confidence = excluded.source_confidence,
+            inferred_year = excluded.inferred_year,
+            processed_status = excluded.processed_status,
+            lightroom_connection_id = excluded.lightroom_connection_id,
+            lightroom_image_id_local = excluded.lightroom_image_id_local,
+            lightroom_last_seen_at = current_timestamp,
+            lr_removed = 0,
+            indexed_at = current_timestamp
+        """,
+        (
+            source_name,
+            local_file_path,
+            media_type,
+            inferred_year,
+            processed_status,
+            lightroom_connection_id,
+            lightroom_image_id_local,
+        ),
+    )
+
+
+def mark_missing_lightroom_photos_removed(
+    connection,
+    *,
+    lightroom_connection_id: int,
+    seen_image_ids: Sequence[int],
+) -> int:
+    if seen_image_ids:
+        placeholders = ",".join("?" for _ in seen_image_ids)
+        cursor = connection.execute(
+            f"""
+            update photos
+            set lr_removed = 1
+            where lightroom_connection_id = ?
+              and coalesce(lightroom_image_id_local, 0) not in ({placeholders})
+            """,
+            (lightroom_connection_id, *seen_image_ids),
+        )
+    else:
+        cursor = connection.execute(
+            """
+            update photos
+            set lr_removed = 1
+            where lightroom_connection_id = ?
+            """,
+            (lightroom_connection_id,),
+        )
+    return int(cursor.rowcount or 0)
+
+
+def count_active_lightroom_photos(connection, lightroom_connection_id: int) -> int:
+    row = connection.execute(
+        """
+        select count(*)
+        from photos
+        where lightroom_connection_id = ?
+          and coalesce(lr_removed, 0) = 0
+        """,
+        (lightroom_connection_id,),
+    ).fetchone()
+    return int(row[0] or 0)
 
 
 def get_library_stats(connection) -> LibraryStats:
@@ -313,9 +623,10 @@ def get_library_stats(connection) -> LibraryStats:
 def list_photos_for_candidates(connection) -> list[PhotoForCandidate]:
     rows = connection.execute(
         """
-        select id, source_name, local_file_path, source_confidence, inferred_year
+        select id, source_name, local_file_path, media_type, source_confidence, inferred_year
         from photos
         where processed_status = 'processed'
+          and coalesce(lr_removed, 0) = 0
         order by source_name, local_file_path
         """
     ).fetchall()
@@ -324,8 +635,9 @@ def list_photos_for_candidates(connection) -> list[PhotoForCandidate]:
             id=int(row[0]),
             source_name=row[1],
             local_file_path=row[2],
-            source_confidence=float(row[3]),
-            inferred_year=row[4],
+            media_type=str(row[3] or "image"),
+            source_confidence=float(row[4]),
+            inferred_year=row[5],
         )
         for row in rows
     ]
@@ -602,6 +914,59 @@ def update_candidate_group_photo_crop(
         where group_id = ? and photo_id = ?
         """,
         (crop_ratio, crop_anchor_x, crop_anchor_y, crop_tightness, group_id, photo_id),
+    )
+
+
+def list_media_crops(connection, draft_id: int) -> list[MediaCropRecord]:
+    rows = connection.execute(
+        """
+        select id, draft_id, photo_id, aspect_ratio, x, y, width, height, updated_at
+        from media_crops
+        where draft_id = ?
+        order by photo_id asc
+        """,
+        (draft_id,),
+    ).fetchall()
+    return [
+        MediaCropRecord(
+            id=int(row[0]),
+            draft_id=int(row[1]),
+            photo_id=int(row[2]),
+            aspect_ratio=str(row[3]),
+            x=float(row[4]),
+            y=float(row[5]),
+            width=float(row[6]),
+            height=float(row[7]),
+            updated_at=str(row[8]),
+        )
+        for row in rows
+    ]
+
+
+def upsert_media_crop(
+    connection,
+    *,
+    draft_id: int,
+    photo_id: int,
+    aspect_ratio: str,
+    x: float,
+    y: float,
+    width: float,
+    height: float,
+) -> None:
+    connection.execute(
+        """
+        insert into media_crops (draft_id, photo_id, aspect_ratio, x, y, width, height)
+        values (?, ?, ?, ?, ?, ?, ?)
+        on conflict(draft_id, photo_id) do update set
+            aspect_ratio = excluded.aspect_ratio,
+            x = excluded.x,
+            y = excluded.y,
+            width = excluded.width,
+            height = excluded.height,
+            updated_at = current_timestamp
+        """,
+        (draft_id, photo_id, aspect_ratio, x, y, width, height),
     )
 
 
@@ -1172,12 +1537,14 @@ def create_publish_attempt(
     connection,
     *,
     draft_id: int,
+    destination: str = "meta",
     post_type: str,
     image_url: Optional[str],
     caption: Optional[str],
     status: str,
     container_id: Optional[str] = None,
     published_media_id: Optional[str] = None,
+    published_url: Optional[str] = None,
     status_code: Optional[str] = None,
     status_message: Optional[str] = None,
     image_urls: Optional[Sequence[str]] = None,
@@ -1191,26 +1558,29 @@ def create_publish_attempt(
         """
         insert into publish_attempts (
             draft_id,
+            destination,
             post_type,
             image_url,
             caption,
             container_id,
             published_media_id,
+            published_url,
             status,
             status_code,
             status_message,
             image_urls_json,
             child_container_ids_json
-        )
-        values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             draft_id,
+            destination,
             post_type,
             image_url,
             caption,
             container_id,
             published_media_id,
+            published_url,
             status,
             status_code,
             status_message,
@@ -1228,6 +1598,7 @@ def update_publish_attempt(
     status: str,
     container_id: Optional[str] = None,
     published_media_id: Optional[str] = None,
+    published_url: Optional[str] = None,
     status_code: Optional[str] = None,
     status_message: Optional[str] = None,
     image_urls: Optional[Sequence[str]] = None,
@@ -1243,6 +1614,7 @@ def update_publish_attempt(
         set status = ?,
             container_id = coalesce(?, container_id),
             published_media_id = coalesce(?, published_media_id),
+            published_url = coalesce(?, published_url),
             status_code = coalesce(?, status_code),
             status_message = coalesce(?, status_message),
             image_urls_json = coalesce(?, image_urls_json),
@@ -1254,6 +1626,7 @@ def update_publish_attempt(
             status,
             container_id,
             published_media_id,
+            published_url,
             status_code,
             status_message,
             image_urls_json,
@@ -1267,8 +1640,8 @@ def update_publish_attempt(
 def get_publish_attempt(connection, attempt_id: int) -> Optional[PublishAttemptRecord]:
     row = connection.execute(
         """
-        select id, draft_id, post_type, image_url, caption, container_id,
-               published_media_id, status, status_code, status_message,
+        select id, draft_id, destination, post_type, image_url, caption, container_id,
+               published_media_id, published_url, status, status_code, status_message,
                image_urls_json, child_container_ids_json
         from publish_attempts
         where id = ?
@@ -1283,8 +1656,8 @@ def get_publish_attempt(connection, attempt_id: int) -> Optional[PublishAttemptR
 def list_publish_attempts(connection, draft_id: int) -> list[PublishAttemptRecord]:
     rows = connection.execute(
         """
-        select id, draft_id, post_type, image_url, caption, container_id,
-               published_media_id, status, status_code, status_message,
+        select id, draft_id, destination, post_type, image_url, caption, container_id,
+               published_media_id, published_url, status, status_code, status_message,
                image_urls_json, child_container_ids_json
         from publish_attempts
         where draft_id = ?
@@ -1295,25 +1668,64 @@ def list_publish_attempts(connection, draft_id: int) -> list[PublishAttemptRecor
     return [_publish_attempt_from_row(row) for row in rows]
 
 
-def get_latest_published_attempt(connection, draft_id: int) -> Optional[PublishAttemptRecord]:
+def get_latest_published_attempt(
+    connection,
+    draft_id: int,
+    *,
+    destination: str = "meta",
+) -> Optional[PublishAttemptRecord]:
     row = connection.execute(
         """
-        select id, draft_id, post_type, image_url, caption, container_id,
-               published_media_id, status, status_code, status_message,
+        select id, draft_id, destination, post_type, image_url, caption, container_id,
+               published_media_id, published_url, status, status_code, status_message,
                image_urls_json, child_container_ids_json
         from publish_attempts
         where draft_id = ?
+          and destination = ?
           and status = 'published'
           and published_media_id is not null
           and published_media_id != ''
         order by id desc
         limit 1
         """,
-        (draft_id,),
+        (draft_id, destination),
     ).fetchone()
     if row is None:
         return None
     return _publish_attempt_from_row(row)
+
+
+def upsert_draft_publish_destinations(
+    connection,
+    draft_id: int,
+    *,
+    destinations: Sequence[str],
+) -> list[PublishDestinationRecord]:
+    normalized = list(dict.fromkeys(destinations))
+    connection.execute("delete from publish_destinations where draft_id = ?", (draft_id,))
+    for destination in normalized:
+        connection.execute(
+            """
+            insert into publish_destinations (
+                draft_id, destination, enabled, platform_specific_config_json
+            ) values (?, ?, 1, '{}')
+            """,
+            (draft_id, destination),
+        )
+    return list_draft_publish_destinations(connection, draft_id)
+
+
+def list_draft_publish_destinations(connection, draft_id: int) -> list[PublishDestinationRecord]:
+    rows = connection.execute(
+        """
+        select id, draft_id, destination, enabled, platform_specific_config_json
+        from publish_destinations
+        where draft_id = ?
+        order by id
+        """,
+        (draft_id,),
+    ).fetchall()
+    return [_publish_destination_from_row(row) for row in rows]
 
 
 def upsert_published_post_snapshot(
@@ -1691,16 +2103,18 @@ def _publish_attempt_from_row(row) -> PublishAttemptRecord:
     return PublishAttemptRecord(
         id=int(row[0]),
         draft_id=int(row[1]),
-        post_type=row[2],
-        image_url=row[3],
-        caption=row[4],
-        container_id=row[5],
-        published_media_id=row[6],
-        status=row[7],
-        status_code=row[8],
-        status_message=row[9],
-        image_urls=_json_list(row[10]),
-        child_container_ids=_json_list(row[11]),
+        destination=row[2],
+        post_type=row[3],
+        image_url=row[4],
+        caption=row[5],
+        container_id=row[6],
+        published_media_id=row[7],
+        published_url=row[8],
+        status=row[9],
+        status_code=row[10],
+        status_message=row[11],
+        image_urls=_json_list(row[12]),
+        child_container_ids=_json_list(row[13]),
     )
 
 
@@ -1759,6 +2173,16 @@ def _r2_staged_object_from_row(row) -> R2StagedObjectRecord:
         staged_at=row[8],
         deleted_at=row[9],
         cleanup_reason=row[10],
+    )
+
+
+def _publish_destination_from_row(row) -> PublishDestinationRecord:
+    return PublishDestinationRecord(
+        id=int(row[0]),
+        draft_id=int(row[1]),
+        destination=row[2],
+        enabled=bool(row[3]),
+        platform_specific_config=json.loads(row[4]) if row[4] else {},
     )
 
 
@@ -1861,4 +2285,17 @@ def _context_question_from_row(row) -> ContextQuestionRecord:
         question_text=row[3],
         status=row[4],
         answer_text=row[5],
+    )
+
+
+def _lightroom_connection_from_row(row) -> LightroomConnectionRecord:
+    return LightroomConnectionRecord(
+        id=int(row[0]),
+        catalog_path=str(row[1]),
+        catalog_schema_version=None if row[2] is None else str(row[2]),
+        collection_name=str(row[3]),
+        collection_id_local=None if row[4] is None else int(row[4]),
+        connected_at=str(row[5]),
+        last_sync_at=None if row[6] is None else str(row[6]),
+        status=str(row[7]),
     )

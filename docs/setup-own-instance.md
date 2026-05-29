@@ -62,7 +62,30 @@ Create and review a first post:
 .venv/bin/post-relay drafts media-plan --post-id 1 --db data/post_relay.sqlite
 ```
 
+Optional Lightroom-native flows:
+
+```bash
+.venv/bin/post-relay lightroom catalogs list
+.venv/bin/post-relay lightroom connect --catalog ~/Pictures/Lightroom/Main.lrcat --collection IG-Queue --db data/post_relay.sqlite
+.venv/bin/post-relay daemon api-key --db data/post_relay.sqlite
+.venv/bin/post-relay lightroom validate-plugin
+.venv/bin/post-relay lightroom install-plugin
+```
+
+Optional tunnel-backed publish flow (no R2 bucket required):
+
+```bash
+brew install cloudflared
+.venv/bin/post-relay tunnel start --db data/post_relay.sqlite
+.venv/bin/post-relay drafts r2-stage-plan --post-id 1 --from-tunnel --db data/post_relay.sqlite
+.venv/bin/post-relay meta publish-scheduled --post-id 1 --from-tunnel --env-file .env --execute --db data/post_relay.sqlite
+```
+
+Use `POST_RELAY_TUNNEL_PROVIDER=ngrok` only if you already have `ngrok` installed and an authtoken in `.env`. `--from-tunnel` and `--from-staged-r2` are mutually exclusive.
+
 This mode makes no Meta, Discord, or R2 calls. Source media is read but not moved, deleted, or modified.
+
+If you run those review commands from a supported TTY terminal (`iTerm2`, `WezTerm`, `kitty`, or `Ghostty`), Post Relay will also display the generated contact sheet/final preview inline and still print the saved file path. Use `--no-inline` or `POST_RELAY_NO_INLINE=1` to force file-path-only output. In `tmux`, Post Relay warns and falls back unless passthrough is enabled.
 
 ## 2. Local files and what to customize
 
@@ -226,6 +249,17 @@ Use local/no-network planning before live Discord commands:
 .venv/bin/post-relay dm intake --message "start a post about Kyoto night market" --discord-channel-id local-test --db data/post_relay.sqlite
 .venv/bin/post-relay dm next-action --discord-channel-id local-test --db data/post_relay.sqlite
 ```
+
+Optional Anthropic-backed caption generation uses only the guided package stage, not indexing or ranking:
+
+```bash
+POST_RELAY_ANTHROPIC_API_KEY=YOUR_KEY
+.venv/bin/post-relay drafts guided-package-plan --post-id 1 --engine llm --style "more playful" --env-file .env --db data/post_relay.sqlite
+.venv/bin/post-relay drafts caption-history --post-id 1 --db data/post_relay.sqlite
+.venv/bin/post-relay analytics llm-cost-summary --db data/post_relay.sqlite
+```
+
+If the API key is missing or the API call fails, Post Relay falls back to the existing rule-based caption generator and preserves the same explicit `guided-package-accept` review gate before any caption is written to the post.
 
 ## 7. Publishing safety model
 

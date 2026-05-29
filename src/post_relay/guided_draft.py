@@ -1,9 +1,21 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
+from post_relay.caption_generation import (
+    CaptionGenerationCostCapError,
+    CaptionGenerationTransportError,
+    build_caption_generation_request,
+    create_caption_generation_record,
+    current_daily_spend_usd,
+    generate_caption_options,
+    link_latest_caption_generation_acceptance,
+    load_caption_generator_settings,
+    resolve_caption_model,
+    validate_caption_options,
+)
 from post_relay.repository import (
     DraftRecord,
     get_draft,
@@ -32,6 +44,7 @@ class GuidedDraftPackage:
     alt_text: str
     growth_rationale: str
     context_questions: list[str]
+    warnings: list[str] = field(default_factory=list)
 
     def to_text(self) -> str:
         lines = [
@@ -59,6 +72,9 @@ class GuidedDraftPackage:
             lines.extend(f"  - {question}" for question in self.context_questions)
         else:
             lines.append("  - <none>")
+        if self.warnings:
+            lines.append("Warnings:")
+            lines.extend(f"  - {warning}" for warning in self.warnings)
         lines.append("Safety: Do not fabricate exact location, date, people, event, or route facts.")
         return "\n".join(lines)
 
@@ -95,6 +111,12 @@ def build_guided_draft_package(
     audience_hook: Optional[str] = None,
     include: Optional[str] = None,
     avoid: Optional[str] = None,
+    engine: str = "rule_based",
+    model: Optional[str] = None,
+    style: Optional[str] = None,
+    max_chars: int = 300,
+    env_file: Optional[Path] = Path(".env"),
+    caption_generator=None,
 ) -> GuidedDraftPackage:
     draft = _require_draft(connection, draft_id)
     items = list_candidate_group_photo_items(connection, draft.candidate_group_id, included_only=True)
@@ -104,7 +126,7 @@ def build_guided_draft_package(
     hook = audience_hook or "the detail that makes this place worth saving"
     tone = mood or "cinematic and personal"
     include_clause = f" Include: {include}." if include else ""
-    captions = [
+    rule_based_captions = [
         f"Hidden in plain sight: {story}.{include_clause}",
         f"A {tone} look at {story} — the kind of scene you save for later.{include_clause}",
         f"What makes this frame work is {hook}; the rest is the story around it.{include_clause}",
@@ -112,7 +134,108 @@ def build_guided_draft_package(
     hashtags = _hashtag_suggestions(story, location_text)
     context_questions = _context_questions(location_text, story_angle, mood, audience_hook, include, avoid)
     alt_text = _alt_text(selected_count, story, location_text)
-    return GuidedDraftPackage(
+    warnings: list[str] = []
+    rationale = (
+        "Hook-first caption options, a clear lead image, and specific travel context are intended "
+        "to increase saves, shares, profile visits, followers, and follower conversion."
+    )
+    captions = rule_based_captions
+
+    if engine == "llm":
+        settings = load_caption_generator_settings(env_file)
+        if not settings.api_key:
+            warnings.append(
+                "LLM engine unavailable: ANTHROPIC API key missing. Falling back to rule-based generator."
+            )
+        else:
+            resolved_model = resolve_caption_model(model, settings)
+            request = build_caption_generation_request(
+                connection,
+                draft_id,
+                draft=draft,
+                location_text=location_text,
+                story_angle=story_angle,
+                mood=mood,
+                audience_hook=audience_hook,
+                include=include,
+                avoid=avoid,
+                model=resolved_model,
+                style_override=style,
+                max_chars=max_chars,
+            )
+            if settings.daily_cap_usd is not None:
+                daily_spend = current_daily_spend_usd(connection)
+                if daily_spend >= settings.daily_cap_usd:
+                    create_caption_generation_record(
+                        connection,
+                        draft_id=draft_id,
+                        model=resolved_model,
+                        prompt_hash=request.prompt_hash,
+                        input_tokens=0,
+                        output_tokens=0,
+                        cached_input_tokens=0,
+                        latency_ms=0,
+                        cost_usd=0.0,
+                        status="cost_capped",
+                        error_message=f"${daily_spend:.2f} spent of ${settings.daily_cap_usd:.2f} daily cap",
+                    )
+                    connection.commit()
+                    raise CaptionGenerationCostCapError(daily_spend, settings.daily_cap_usd)
+            try:
+                generation = generate_caption_options(
+                    request,
+                    api_key=settings.api_key,
+                    timeout_seconds=settings.timeout_seconds,
+                    caption_generator=caption_generator,
+                )
+                captions = validate_caption_options(generation.options, max_chars=max_chars)
+                rationale = generation.rationale or rationale
+                create_caption_generation_record(
+                    connection,
+                    draft_id=draft_id,
+                    model=resolved_model,
+                    prompt_hash=request.prompt_hash,
+                    input_tokens=generation.usage.input_tokens + generation.usage.cache_creation_input_tokens,
+                    output_tokens=generation.usage.output_tokens,
+                    cached_input_tokens=generation.usage.cache_read_input_tokens,
+                    latency_ms=generation.latency_ms,
+                    cost_usd=generation.cost_usd,
+                    status="success",
+                    rationale=rationale,
+                    options=captions,
+                )
+            except CaptionGenerationTransportError as error:
+                warnings.append(f"LLM generation failed ({error.code}). Falling back to rule-based generator.")
+                create_caption_generation_record(
+                    connection,
+                    draft_id=draft_id,
+                    model=resolved_model,
+                    prompt_hash=request.prompt_hash,
+                    input_tokens=0,
+                    output_tokens=0,
+                    cached_input_tokens=0,
+                    latency_ms=0,
+                    cost_usd=0.0,
+                    status="api_error",
+                    error_message=error.code,
+                )
+            except ValueError as error:
+                warnings.append("LLM output failed validation. Falling back to rule-based generator.")
+                create_caption_generation_record(
+                    connection,
+                    draft_id=draft_id,
+                    model=resolved_model,
+                    prompt_hash=request.prompt_hash,
+                    input_tokens=0,
+                    output_tokens=0,
+                    cached_input_tokens=0,
+                    latency_ms=0,
+                    cost_usd=0.0,
+                    status="validation_failed",
+                    error_message=str(error),
+                )
+
+    package = GuidedDraftPackage(
         draft_id=draft.id,
         post_type_recommendation=post_type,
         post_type_rationale=_post_type_rationale(post_type, selected_count),
@@ -120,12 +243,26 @@ def build_guided_draft_package(
         hashtag_suggestions=hashtags,
         location_text=location_text,
         alt_text=alt_text,
-        growth_rationale=(
-            "Hook-first caption options, a clear lead image, and specific travel context are intended "
-            "to increase saves, shares, profile visits, followers, and follower conversion."
-        ),
+        growth_rationale=rationale,
         context_questions=context_questions,
+        warnings=warnings,
     )
+    upsert_guided_draft_package(
+        connection,
+        draft_id=package.draft_id,
+        post_type_recommendation=package.post_type_recommendation,
+        post_type_rationale=package.post_type_rationale,
+        caption_options=package.caption_options,
+        hashtag_suggestions=package.hashtag_suggestions,
+        location_text=package.location_text,
+        alt_text=package.alt_text,
+        growth_rationale=package.growth_rationale,
+        context_questions=package.context_questions,
+        accepted_caption_index=None,
+        mark_accepted=False,
+    )
+    connection.commit()
+    return package
 
 
 def accept_guided_draft_package(
@@ -152,7 +289,7 @@ def accept_guided_draft_package(
         )
     if updated is None:
         raise DraftNotFound(f"Post {package.draft_id} was not found.")
-    upsert_guided_draft_package(
+    stored = upsert_guided_draft_package(
         connection,
         draft_id=package.draft_id,
         post_type_recommendation=package.post_type_recommendation,
@@ -166,6 +303,12 @@ def accept_guided_draft_package(
         accepted_caption_index=caption_index,
         mark_accepted=True,
     )
+    link_latest_caption_generation_acceptance(
+        connection,
+        draft_id=package.draft_id,
+        selected_option=caption_index,
+        acceptance_id=stored.id,
+    )
     connection.commit()
     return AcceptedGuidedDraftPackage(
         draft_id=package.draft_id,
@@ -174,6 +317,21 @@ def accept_guided_draft_package(
         location_text=package.location_text,
         alt_text=package.alt_text,
         growth_rationale=package.growth_rationale,
+    )
+
+
+def guided_package_from_record(record) -> GuidedDraftPackage:
+    return GuidedDraftPackage(
+        draft_id=record.draft_id,
+        post_type_recommendation=record.post_type_recommendation,
+        post_type_rationale=record.post_type_rationale,
+        caption_options=record.caption_options,
+        hashtag_suggestions=record.hashtag_suggestions,
+        location_text=record.location_text,
+        alt_text=record.alt_text,
+        growth_rationale=record.growth_rationale,
+        context_questions=record.context_questions,
+        warnings=[],
     )
 
 

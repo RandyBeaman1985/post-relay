@@ -126,12 +126,30 @@ def preflight_due_scheduled_publish(
     r2_config: R2StagingConfig,
     now: Optional[str] = None,
 ) -> ScheduledPublishPreflightResult:
-    draft, image_urls, caption = _validate_scheduled_publish_readiness(
+    image_urls = _resolve_staged_urls(connection, draft_id, r2_config)
+    return preflight_scheduled_publish_from_urls(
         connection,
         draft_id,
-        r2_config=r2_config,
+        image_urls=image_urls,
         now=now,
         require_due=True,
+    )
+
+
+def preflight_scheduled_publish_from_urls(
+    connection,
+    draft_id: int,
+    *,
+    image_urls: list[str],
+    now: Optional[str] = None,
+    require_due: bool = True,
+) -> ScheduledPublishPreflightResult:
+    draft, _validated_image_urls, caption = _validate_scheduled_publish_inputs(
+        connection,
+        draft_id,
+        image_urls=image_urls,
+        now=now,
+        require_due=require_due,
     )
     location_status, location_text, location_tag_name, location_skip_reason = _location_decision_summary(
         connection,
@@ -160,10 +178,11 @@ def build_scriptless_scheduled_publish_plan(
     db_path: Path,
     env_file: Path,
 ) -> ScriptlessScheduledPublishPlan:
-    draft, image_urls, _caption = _validate_scheduled_publish_readiness(
+    image_urls = _resolve_staged_urls(connection, draft_id, r2_config)
+    draft, _validated_image_urls, _caption = _validate_scheduled_publish_inputs(
         connection,
         draft_id,
-        r2_config=r2_config,
+        image_urls=image_urls,
         require_due=False,
     )
     location_status, location_text, location_tag_name, location_skip_reason = _location_decision_summary(
@@ -203,6 +222,25 @@ def _validate_scheduled_publish_readiness(
     now: Optional[str] = None,
     require_due: bool,
 ):
+    image_urls = _resolve_staged_urls(connection, draft_id, r2_config)
+    draft, _validated_image_urls, caption = _validate_scheduled_publish_inputs(
+        connection,
+        draft_id,
+        image_urls=image_urls,
+        now=now,
+        require_due=require_due,
+    )
+    return draft, image_urls, caption
+
+
+def _validate_scheduled_publish_inputs(
+    connection,
+    draft_id: int,
+    *,
+    image_urls: list[str],
+    now: Optional[str] = None,
+    require_due: bool,
+):
     draft = get_draft(connection, draft_id)
     if draft is None:
         raise ScheduledPublishNotReady(f"Post {draft_id} was not found")
@@ -213,7 +251,6 @@ def _validate_scheduled_publish_readiness(
     if not draft.scheduled_for:
         raise ScheduledPublishNotReady(f"Post {draft_id} must have scheduled_for before scheduled publish execution")
     scheduled_for = draft.scheduled_for
-
     scheduled_at = _parse_runner_timestamp(scheduled_for, label="scheduled_for")
     if require_due:
         current_time = _parse_runner_timestamp(now, label="current time") if now else datetime.now().astimezone()
@@ -224,17 +261,16 @@ def _validate_scheduled_publish_readiness(
             )
 
     _require_active_double_approval(connection, draft_id)
-    image_urls = _resolve_staged_urls(connection, draft_id, r2_config)
     selected_count = len(list_candidate_group_photo_paths(connection, draft.candidate_group_id))
     caption = compose_final_meta_caption(draft)
     if not caption:
         raise ScheduledPublishNotReady("Scheduled publish requires a non-empty approved caption")
     if draft.post_type == "single_image":
         if selected_count != 1 or len(image_urls) != 1:
-            raise ScheduledPublishNotReady("Scheduled single_image publish requires exactly one staged R2 media URL")
+            raise ScheduledPublishNotReady("Scheduled single_image publish requires exactly one staged public media URL")
     elif draft.post_type == "carousel":
         if selected_count < 2 or len(image_urls) != selected_count:
-            raise ScheduledPublishNotReady("Scheduled carousel publish requires complete staged R2 media for each selected image")
+            raise ScheduledPublishNotReady("Scheduled carousel publish requires complete staged public media for each selected image")
         if len(image_urls) > 10:
             raise ScheduledPublishNotReady("Scheduled carousel publish supports at most ten images")
     else:
@@ -251,8 +287,31 @@ def execute_due_scheduled_publish(
     now: Optional[str] = None,
 ):
     preflight_due_scheduled_publish(connection, draft_id, r2_config=r2_config, now=now)
-    draft = get_draft(connection, draft_id)
     image_urls = _resolve_staged_urls(connection, draft_id, r2_config)
+    return execute_scheduled_publish_from_urls(
+        connection,
+        draft_id,
+        image_urls=image_urls,
+        client=client,
+        now=now,
+    )
+
+
+def execute_scheduled_publish_from_urls(
+    connection,
+    draft_id: int,
+    *,
+    image_urls: list[str],
+    client: MetaGraphClient,
+    now: Optional[str] = None,
+):
+    draft, _image_urls, _caption = _validate_scheduled_publish_inputs(
+        connection,
+        draft_id,
+        image_urls=image_urls,
+        now=now,
+        require_due=True,
+    )
     try:
         if draft.post_type == "single_image":
             return execute_single_image_publish_validation(

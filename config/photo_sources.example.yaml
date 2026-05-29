@@ -21,10 +21,41 @@ publish_exports:
   root: data/publish_exports
   default_profile: feed_portrait_3x4
 
+vision:
+  enabled: true
+  default_model: basic_local_v1
+  batch_size: 32
+  device: auto
+  near_dup_threshold: 0.92
+  model_cache_dir: ~/.cache/post-relay/models
+
+web_ui:
+  default_port_range: [8000, 9000]
+  shutdown_grace_seconds: 5
+  session_token_ttl_minutes: 30
+
+video:
+  ffmpeg_path: ffmpeg
+  ffprobe_path: ffprobe
+  thumbnail_default_offset_seconds: 1.0
+  max_size_bytes: 1073741824
+  reel_polling_interval_seconds: 5
+  reel_polling_max_seconds: 300
+
+lightroom:
+  default_catalog: ~/Pictures/Lightroom/Main.lrcat
+  default_collection: IG-Queue
+  watch_interval_seconds: 60
+  allow_locked_catalog_read: false
+
 r2_staging:
   # Self-managed R2 staging is optional. For the first friend/beta round, bring
   # your own Cloudflare R2 bucket and S3-compatible R2 credentials. See:
   # docs/byo-r2-bucket-setup.md
+  # If you prefer not to configure R2 at all, use:
+  #   post-relay tunnel start
+  #   post-relay drafts r2-stage-plan --from-tunnel --post-id N
+  #   post-relay meta publish-scheduled --from-tunnel --post-id N --execute
   # Keep disabled until bucket settings and POST_RELAY_R2_* credentials are
   # configured privately in .env.
   enabled: false
@@ -45,3 +76,8 @@ supported_image_extensions:
   - .heic
   - .tif
   - .tiff
+
+supported_video_extensions:
+  - .mp4
+  - .mov
+  - .m4v

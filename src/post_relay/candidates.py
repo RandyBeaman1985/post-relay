@@ -31,7 +31,12 @@ def build_candidate_groups(connection) -> CandidateBuildResult:
     for (source_name, source_folder), group_photos in grouped.items():
         group_photos = sorted(group_photos, key=lambda photo: photo.local_file_path)
         photo_count = len(group_photos)
-        post_type = "carousel" if photo_count > 1 else "single_image"
+        if photo_count == 1 and group_photos[0].media_type == "video":
+            post_type = "reel"
+        elif photo_count > 1:
+            post_type = "carousel"
+        else:
+            post_type = "single_image"
         confidence = sum(photo.source_confidence for photo in group_photos) / photo_count
         source_year = _common_year([photo.inferred_year for photo in group_photos])
         group_id = create_candidate_group(
