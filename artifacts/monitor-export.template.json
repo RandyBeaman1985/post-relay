@@ -1,0 +1,8 @@
+[
+  {
+    "status": "ok",
+    "detail": "REPLACE_WITH_REAL_MONITOR_DETAIL",
+    "latency_ms": "<integer-ms>",
+    "checked_at": "YYYY-MM-DDTHH:MM:SS+00:00"
+  }
+]

@@ -1,0 +1,21 @@
+{
+  "model_id": "basic_local_v1",
+  "benchmark_run_id": "vision-benchmark-basic_local_v1-150a7e0f",
+  "requested_device": "auto",
+  "effective_device": "cpu",
+  "requested_sample_size": 1000,
+  "available_photo_count": 1001,
+  "benchmarked_photo_count": 1000,
+  "processed_count": 1000,
+  "skipped_count": 0,
+  "missing_count": 0,
+  "total_seconds": 0.7462329999999999,
+  "photos_per_second": 1340.0640282592703,
+  "target_photo_count": 1000,
+  "target_max_seconds": 300.0,
+  "meets_prd_target": true,
+  "warnings": [],
+  "ac5_2_status": "PASS",
+  "failures": [],
+  "mutation_statement": "Benchmark only mutates local vision indexing tables. No posts, approvals, schedules, Discord, R2, or Meta state were changed."
+}

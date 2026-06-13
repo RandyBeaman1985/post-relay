@@ -1,0 +1,30 @@
+{
+  "draft_id": 2,
+  "status": "planned",
+  "validation_run_id": "reel-validate-2-63297acd",
+  "source_mode": "tunnel",
+  "meta_called": false,
+  "generated_at": "2026-05-29T21:21:46+00:00",
+  "video_url": "https://brochure-strengthening-kurt-pam.trycloudflare.com/media/1001/1780090306/a1ecad118043594f989d89f0e15f2037ffdd3abdae769968b95516e0a62ae243.mp4",
+  "video_url_sha256": "19a71a3441c1a0b6874624fc62002aa56cb6368201ac9dafb4e1e498999de132",
+  "caption": "Acceptance seed reel caption for local PRD 8 audit setup.",
+  "caption_sha256": "9e9017909322dab2e427bf853882bb9a26b3a437d9461ef4cb94fd177c52bedf",
+  "container_id": null,
+  "status_code": null,
+  "published_media_id": null,
+  "status_message": null,
+  "poll_attempts": 0,
+  "elapsed_seconds": 0,
+  "ac8_3_status": "FAIL",
+  "failure_kinds": [
+    "missing_access_token",
+    "missing_meta_credentials"
+  ],
+  "missing_access_token": true,
+  "missing_instagram_account_id": false,
+  "missing_meta_credentials": true,
+  "failures": [
+    "POST_RELAY_USER_ACCESS_TOKEN or META_ACCESS_TOKEN is required in the environment or private .env file"
+  ],
+  "mutation_statement": "No posts, approvals, schedules, Discord, R2, or Meta state were changed."
+}

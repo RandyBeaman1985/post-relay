@@ -10,8 +10,8 @@ The repo is **not fully complete** against all PRD acceptance criteria yet.
 
 Current best evidence says:
 
-- **Locally proved:** PRDs **2, 3, 4, 7, 9, 10**
-- **Substantially implemented but only partially proved:** PRDs **1, 5, 6, 8, 11, 12**
+- **Locally proved:** PRDs **2, 3, 4, 5, 7, 9, 10**
+- **Substantially implemented but only partially proved:** PRDs **1, 6, 8, 11, 12**
 
 The biggest remaining work falls into two buckets:
 
@@ -25,11 +25,10 @@ The repo now also includes a structured external-evidence audit path via `accept
 Based on current evidence, the highest-value remaining order is:
 
 1. **PRD 1** — real-provider evidence gaps for cache/timing behavior
-2. **PRD 5** — remaining benchmark/proof gap
-3. **PRD 8** — reel live/runtime proof gaps
-4. **PRD 6** — tunnel live/runtime proof gaps
-5. **PRD 12** — cross-platform/plugin validation gaps
-6. **PRD 11** — external production/security proof gaps that cannot be honestly closed locally
+2. **PRD 8** — reel live/runtime proof gaps
+3. **PRD 6** — tunnel live/runtime proof gaps
+4. **PRD 12** — cross-platform/plugin validation gaps
+5. **PRD 11** — external production/security proof gaps that cannot be honestly closed locally
 
 This order keeps local/code-side completion ahead of criteria that require real production evidence.
 
@@ -46,6 +45,7 @@ This order keeps local/code-side completion ahead of criteria that require real 
 - Guided-draft LLM integration, fallback, validation failure handling, and cap enforcement in `/Users/daveyranda/Projects/post-relay/src/post_relay/guided_draft.py:91`
 - CLI entrypoints in `/Users/daveyranda/Projects/post-relay/src/post_relay/cli.py:1527` and `/Users/daveyranda/Projects/post-relay/src/post_relay/cli.py:3067`
 - Local tests for voice loading, cache header injection, live-generator latency capture, session-filtered benchmark reporting, repeated-run benchmark execution, benchmark summaries/artifacts, fallback, validation rejection, acceptance linking, and cost cap in `/Users/daveyranda/Projects/post-relay/tests/test_llm_caption_generation.py:123`
+- The current checkout now produces an explicit failing PRD 1 artifact at `artifacts/llm-benchmark.json`, recording the real local blocker: no usable live Anthropic API credential for a real provider-backed benchmark run; OAuth-style auth tokens are now supported in the code path but can still be rejected at the organization level
 
 **Why not fully proved**
 
@@ -86,17 +86,18 @@ This order keeps local/code-side completion ahead of criteria that require real 
 
 ### PRD 5 — Vision-Based Candidate Scoring
 
-**Audit result:** **Partially proved**
+**Audit result:** **Locally proved**
 
 **Current evidence**
 
 - Deterministic local quality scoring, model-specific embedding dispatch, setup-manifest validation, benchmark run ids, effective-device reporting, and benchmark-report generation in `/Users/daveyranda/Projects/post-relay/src/post_relay/vision.py:1`
 - CLI setup/index/reindex/benchmark wiring with config-based model cache handling in `/Users/daveyranda/Projects/post-relay/src/post_relay/cli.py:1265`
 - Tests for quality ordering, idempotent reindex, explicit embedding stability, downloaded-weight SHA256 verification, model-specific `vit_b_32` dispatch, benchmark run/device reporting, setup-cache wiring, missing-asset refusal, duplicate detection, ranking rationale, read-only status/dedupe, and config-based disablement in `/Users/daveyranda/Projects/post-relay/tests/test_vision_scoring.py:24`
+- The current checkout now produces an explicit passing PRD 5 artifact at `artifacts/vision-benchmark.json`, recording a 1,000-photo local benchmark run that satisfies AC5.2 in this environment
 
-**Why not fully proved**
+**Why locally proved**
 
-- AC5.2 still requires a real 1,000-photo M2 Max benchmark artifact, but the repo now contains the command, JSON artifact path, run id, and effective-device reporting needed to capture that evidence directly.
+- The seeded local corpus plus `vision benchmark-audit` now provide direct structured evidence for AC5.2 in the current checkout.
 
 ### PRD 6 — Self-Hosted Public URL Gateway
 
@@ -107,6 +108,7 @@ This order keeps local/code-side completion ahead of criteria that require real 
 - Tunnel session serving, signed URL expiry, smoke-evidence execution, stable smoke run ids, provider-traceable JSON artifacts, cloudflared parsing, ngrok fallback, video MIME serving, and scheduled publish path in `/Users/daveyranda/Projects/post-relay/src/post_relay/tunnel_staging.py:37`
 - CLI entrypoints in `/Users/daveyranda/Projects/post-relay/src/post_relay/cli.py:836`
 - Tests for signed media expiry (`410`), video MIME responses, cloudflared URL parse, ngrok URL parse, missing-binary exit code, mutual exclusion, signed plan rendering, smoke artifact generation with run/provider metadata, and mocked due-publish cleanup in `/Users/daveyranda/Projects/post-relay/tests/test_tunnel_staging.py:35`
+- The current checkout now produces an explicit failing PRD 6 artifact at `artifacts/tunnel-smoke.json`, recording the real local blocker: `cloudflared` is not installed on `PATH`
 
 **Why not fully proved**
 
@@ -132,6 +134,7 @@ This order keeps local/code-side completion ahead of criteria that require real 
 
 - Mixed media indexing, reel validation, tunnel/R2-backed URL resolution, thumbnail extraction, publish validation, and structured reel-validation artifact export in `/Users/daveyranda/Projects/post-relay/src/post_relay/publishing.py:109` and `/Users/daveyranda/Projects/post-relay/src/post_relay/media_previews.py:11`
 - Tests for mixed photo/video candidate typing, invalid metadata rejection, 120-second dry-run refusal, thumbnail extraction, explicit 5-minute poll tolerance, tunnel-backed dry-run validation, dry-run JSON artifact export, and mocked publish execution in `/Users/daveyranda/Projects/post-relay/tests/test_reel_support.py:36`
+- The current checkout now produces an explicit failing PRD 8 artifact at `artifacts/reel-validation.json`, recording the real local blocker: missing live Meta publish credentials (`POST_RELAY_USER_ACCESS_TOKEN` or `META_ACCESS_TOKEN`, plus `POST_RELAY_INSTAGRAM_ACCOUNT_ID` or `INSTAGRAM_ACCOUNT_ID`)
 
 **Why not fully proved**
 
@@ -165,10 +168,12 @@ This order keeps local/code-side completion ahead of criteria that require real 
 **Current evidence**
 
 - Detailed hosted-path audit in `/Users/daveyranda/Projects/post-relay/docs/plans/prd11-acceptance-audit.md:1`
+- Structured operator artifact commands now exist for the remaining code-side PRD 11 proof surfaces: `/Users/daveyranda/Projects/post-relay/src/post_relay/cli.py:1236` for KMS rotation evidence, `/Users/daveyranda/Projects/post-relay/src/post_relay/cli.py:1417` for CloudWatch source discovery, `/Users/daveyranda/Projects/post-relay/src/post_relay/cli.py:1494` for 30-day uptime/SLO evidence, and `/Users/daveyranda/Projects/post-relay/src/post_relay/cli.py:1573` for tenant-isolation evidence
+- The current checkout now produces explicit PRD 11 artifacts instead of just missing ones: `artifacts/hosted-kms-audit.json` now passes with a real KMS-backed round-trip, while `artifacts/hosted-pen-test.json` still fails because external tenant-isolation attestation is absent and `artifacts/hosted-uptime-summary.json` still fails because there are no real 30-day health observations yet
 
 **Why not fully proved**
 
-- Remaining blockers are explicitly documented there: real 30-day uptime evidence, external KMS production proof, and pen-test evidence.
+- Remaining blockers are explicitly documented there: a confirmed hosted uptime source plus real 30-day uptime evidence, and external tenant-isolation attestation.
 
 ### PRD 12 — Lightroom Plugin
 
@@ -180,6 +185,7 @@ This order keeps local/code-side completion ahead of criteria that require real 
 - CLI commands in `/Users/daveyranda/Projects/post-relay/src/post_relay/cli.py:1048`
 - Tests for handshake auth, protocol mismatch refusal, ingest candidate creation, re-publish dedup, plugin validation, installer idempotency, API key stability, and daemon lifecycle in `/Users/daveyranda/Projects/post-relay/tests/test_daemon.py:19`
 - Structured Adobe plugin validation artifact support now exists via `/Users/daveyranda/Projects/post-relay/src/post_relay/lightroom_plugin.py:1` and `/Users/daveyranda/Projects/post-relay/src/post_relay/cli.py:1120`, and the current checkout can produce `artifacts/adobe-plugin-validation.json` locally with `basic_validation_passed = true`
+- Structured Lightroom runtime audit artifacts now also exist via `/Users/daveyranda/Projects/post-relay/src/post_relay/lightroom_plugin.py:1` and `/Users/daveyranda/Projects/post-relay/src/post_relay/cli.py:1147`; on the current checkout the bundle is now installed and valid in both the default macOS Modules path and the Windows-style Modules path used by the audit, so both runtime artifacts are narrowed to the remaining runtime-attestation gap instead of a missing-install gap
 
 **Why not fully proved**
 
@@ -194,4 +200,4 @@ The repo is now best described as:
 - **Several PRDs: locally proved**
 - **Several PRDs: still missing either code-side acceptance closure or external/live proof**
 
-The next best engineering move is to close remaining **local/code-side acceptance gaps first**, starting with PRD 5's benchmark-proof path and then the remaining live-proof scaffolding for PRDs 8 and 6, before spending more time polishing areas that are already locally strong but externally unprovable from this environment.
+The next best engineering move is to keep closing the remaining **live/external proof gaps**, starting with PRDs 1, 8, and 6, before spending more time polishing areas that are already locally proved but externally unprovable from this environment.

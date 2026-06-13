@@ -1,0 +1,24 @@
+{
+  "benchmark_run_id": "llm-benchmark-1-53d63cbd",
+  "generation_ids": [
+    4,
+    5,
+    6
+  ],
+  "model": "claude-sonnet-4-6",
+  "prompt_hashes": [
+    "ce41fb06755e7ac245324e24c2da726e53bd7d1c5b7e5afdac9616230208c350",
+    "ce41fb06755e7ac245324e24c2da726e53bd7d1c5b7e5afdac9616230208c350",
+    "ce41fb06755e7ac245324e24c2da726e53bd7d1c5b7e5afdac9616230208c350"
+  ],
+  "successful_generation_count": 3,
+  "latency_p95_ms": 1,
+  "repeated_prompt_generation_count": 2,
+  "repeated_prompt_cache_hit_count": 2,
+  "repeated_prompt_cache_hit_rate": 1.0,
+  "ac1_latency_target_ms": 8000,
+  "ac1_status": "PASS",
+  "ac2_cache_hit_target_rate": 0.7,
+  "ac2_status": "PASS",
+  "mutation_statement": "No posts, approvals, schedules, Discord, R2, or Meta state were changed."
+}

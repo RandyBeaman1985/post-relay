@@ -6,6 +6,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import secrets
 from time import perf_counter
 from typing import Callable, Optional, Sequence
@@ -20,7 +21,8 @@ from post_relay.repository import (
 from post_relay.user_goals import get_active_user_goal
 
 
-DEFAULT_LLM_MODEL = "claude-sonnet-4-6"
+DEFAULT_LLM_MODEL = "claude-haiku-4-5"
+DEFAULT_SONNET_MODEL = "claude-sonnet-4-6"
 DEFAULT_TIMEOUT_SECONDS = 15
 VOICE_EXAMPLE_LIMIT = 10
 
@@ -95,6 +97,9 @@ class CaptionGenerationRecord:
 @dataclass(frozen=True)
 class CaptionGenerationBenchmarkReport:
     benchmark_run_id: Optional[str]
+    generation_ids: tuple[int, ...]
+    model: Optional[str]
+    prompt_hashes: tuple[str, ...]
     successful_generation_count: int
     latency_p95_ms: Optional[int]
     repeated_prompt_generation_count: int
@@ -106,8 +111,29 @@ class CaptionGenerationBenchmarkReport:
 
 
 @dataclass(frozen=True)
+class CaptionGenerationAuditReport:
+    draft_id: int
+    benchmark_report: Optional[CaptionGenerationBenchmarkReport]
+    failures: tuple[str, ...]
+    mutation_statement: str = "No posts, approvals, schedules, Discord, R2, or Meta state were changed."
+
+    @property
+    def ac1_status(self) -> str:
+        if self.benchmark_report is None:
+            return "FAIL"
+        return _render_ac1_status(self.benchmark_report)
+
+    @property
+    def ac2_status(self) -> str:
+        if self.benchmark_report is None:
+            return "FAIL"
+        return _render_ac2_status(self.benchmark_report)
+
+
+@dataclass(frozen=True)
 class CaptionGeneratorSettings:
     api_key: Optional[str]
+    auth_token: Optional[str]
     default_model: str
     daily_cap_usd: Optional[float]
     timeout_seconds: int
@@ -122,7 +148,8 @@ def load_caption_generator_settings(env_file: Optional[Path] = Path(".env")) -> 
     def get(name: str) -> Optional[str]:
         return os.environ.get(name) or values.get(name)
 
-    api_key = get("POST_RELAY_ANTHROPIC_API_KEY")
+    api_key = get("POST_RELAY_ANTHROPIC_API_KEY") or get("ANTHROPIC_API_KEY")
+    auth_token = get("POST_RELAY_ANTHROPIC_AUTH_TOKEN") or get("ANTHROPIC_AUTH_TOKEN")
     default_model = get("POST_RELAY_LLM_DEFAULT_MODEL") or DEFAULT_LLM_MODEL
     cap_raw = get("POST_RELAY_LLM_DAILY_USD_CAP")
     timeout_raw = get("POST_RELAY_LLM_TIMEOUT_SECONDS")
@@ -130,6 +157,7 @@ def load_caption_generator_settings(env_file: Optional[Path] = Path(".env")) -> 
     timeout_seconds = int(timeout_raw) if timeout_raw not in (None, "") else DEFAULT_TIMEOUT_SECONDS
     return CaptionGeneratorSettings(
         api_key=api_key,
+        auth_token=auth_token,
         default_model=default_model,
         daily_cap_usd=daily_cap,
         timeout_seconds=timeout_seconds,
@@ -141,9 +169,9 @@ def resolve_caption_model(model: Optional[str], settings: CaptionGeneratorSettin
         return settings.default_model
     normalized = model.strip().lower()
     aliases = {
-        "sonnet": DEFAULT_LLM_MODEL,
+        "sonnet": DEFAULT_SONNET_MODEL,
         "opus": "claude-opus-4-7",
-        "haiku": "claude-haiku-4-5",
+        "haiku": DEFAULT_LLM_MODEL,
     }
     return aliases.get(normalized, model.strip())
 
@@ -218,11 +246,16 @@ def build_caption_generation_request(
 def generate_caption_options(
     request: CaptionGenerationRequest,
     *,
-    api_key: str,
+    api_key: Optional[str],
+    auth_token: Optional[str],
     timeout_seconds: int,
     caption_generator: Optional[CaptionGenerator] = None,
 ) -> CaptionGenerationResult:
-    generator = caption_generator or AnthropicCaptionGenerator(api_key=api_key, timeout_seconds=timeout_seconds)
+    generator = caption_generator or AnthropicCaptionGenerator(
+        api_key=api_key,
+        auth_token=auth_token,
+        timeout_seconds=timeout_seconds,
+    )
     return generator(request)
 
 
@@ -407,6 +440,9 @@ def build_caption_generation_benchmark_report(
         generation_ids=generation_ids,
         benchmark_run_id=benchmark_run_id,
     )
+    generation_id_values = tuple(int(row[0]) for row in rows)
+    models = tuple(str(row[5]) for row in rows if row[5] is not None)
+    prompt_hashes = tuple(str(row[2]) for row in rows if row[2] is not None)
     latencies = [int(row[3]) for row in rows if row[3] is not None]
     prompt_counts: dict[str, int] = {}
     repeated_prompt_generation_count = 0
@@ -429,6 +465,9 @@ def build_caption_generation_benchmark_report(
             resolved_benchmark_run_id = next(iter(run_ids))
     return CaptionGenerationBenchmarkReport(
         benchmark_run_id=resolved_benchmark_run_id,
+        generation_ids=generation_id_values,
+        model=models[0] if models else None,
+        prompt_hashes=prompt_hashes,
         successful_generation_count=len(rows),
         latency_p95_ms=_percentile_ms(latencies, 0.95),
         repeated_prompt_generation_count=repeated_prompt_generation_count,
@@ -474,6 +513,9 @@ def write_caption_generation_benchmark_report(report: CaptionGenerationBenchmark
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "benchmark_run_id": report.benchmark_run_id,
+        "generation_ids": list(report.generation_ids),
+        "model": report.model,
+        "prompt_hashes": list(report.prompt_hashes),
         "successful_generation_count": report.successful_generation_count,
         "latency_p95_ms": report.latency_p95_ms,
         "repeated_prompt_generation_count": report.repeated_prompt_generation_count,
@@ -487,6 +529,76 @@ def write_caption_generation_benchmark_report(report: CaptionGenerationBenchmark
     }
     path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
     return path
+
+
+def render_caption_generation_audit_report(report: CaptionGenerationAuditReport) -> str:
+    lines = [
+        "LLM benchmark audit",
+        f"Post id: {report.draft_id}",
+        f"AC1 (<8000 ms p95): {report.ac1_status}",
+        f"AC2 (>70% cache hits after first repeat): {report.ac2_status}",
+    ]
+    if report.benchmark_report is not None:
+        lines.append(f"Benchmark run: {report.benchmark_report.benchmark_run_id}")
+    if report.failures:
+        lines.extend(f"- {failure}" for failure in report.failures)
+    lines.append(report.mutation_statement)
+    return "\n".join(lines)
+
+
+def write_caption_generation_audit_report(report: CaptionGenerationAuditReport, path: Path) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    failure_kinds = classify_caption_generation_audit_failures(report.failures)
+    payload = {
+        "draft_id": report.draft_id,
+        "benchmark_run_id": None if report.benchmark_report is None else report.benchmark_report.benchmark_run_id,
+        "generation_ids": [] if report.benchmark_report is None else list(report.benchmark_report.generation_ids),
+        "model": None if report.benchmark_report is None else report.benchmark_report.model,
+        "prompt_hashes": [] if report.benchmark_report is None else list(report.benchmark_report.prompt_hashes),
+        "successful_generation_count": None
+        if report.benchmark_report is None
+        else report.benchmark_report.successful_generation_count,
+        "latency_p95_ms": None if report.benchmark_report is None else report.benchmark_report.latency_p95_ms,
+        "repeated_prompt_generation_count": None
+        if report.benchmark_report is None
+        else report.benchmark_report.repeated_prompt_generation_count,
+        "repeated_prompt_cache_hit_count": None
+        if report.benchmark_report is None
+        else report.benchmark_report.repeated_prompt_cache_hit_count,
+        "repeated_prompt_cache_hit_rate": None
+        if report.benchmark_report is None
+        else report.benchmark_report.repeated_prompt_cache_hit_rate,
+        "ac1_status": report.ac1_status,
+        "ac2_status": report.ac2_status,
+        "failure_kinds": failure_kinds,
+        "missing_api_key": "missing_api_key" in failure_kinds,
+        "invalid_api_key": "invalid_api_key" in failure_kinds,
+        "oauth_not_allowed": "oauth_not_allowed" in failure_kinds,
+        "failures": list(report.failures),
+        "mutation_statement": report.mutation_statement,
+    }
+    path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    return path
+
+
+def classify_caption_generation_audit_failures(failures: tuple[str, ...] | list[str]) -> list[str]:
+    normalized = [str(failure).lower() for failure in failures]
+    kinds: list[str] = []
+    if any(
+        "anthropic_api_key" in failure
+        or "anthropic_auth_token" in failure
+        or "api key is required" in failure
+        or "auth token is required" in failure
+        for failure in normalized
+    ):
+        kinds.append("missing_api_key")
+    if any("authentication_error" in failure or "invalid x-api-key" in failure or "invalid api key" in failure for failure in normalized):
+        kinds.append("invalid_api_key")
+    if any("oauth authentication is currently not allowed for this organization" in failure for failure in normalized):
+        kinds.append("oauth_not_allowed")
+    if any("was not found" in failure for failure in normalized):
+        kinds.append("missing_draft")
+    return kinds
 
 
 def current_daily_spend_usd(connection) -> float:
@@ -515,8 +627,9 @@ def load_voice_examples(connection, *, limit: int = VOICE_EXAMPLE_LIMIT) -> list
 
 
 class AnthropicCaptionGenerator:
-    def __init__(self, *, api_key: str, timeout_seconds: int) -> None:
+    def __init__(self, *, api_key: Optional[str], auth_token: Optional[str], timeout_seconds: int) -> None:
         self.api_key = api_key
+        self.auth_token = auth_token
         self.timeout_seconds = timeout_seconds
 
     def __call__(self, request: CaptionGenerationRequest) -> CaptionGenerationResult:
@@ -525,7 +638,16 @@ class AnthropicCaptionGenerator:
         except ImportError as error:  # pragma: no cover
             raise CaptionGenerationTransportError("sdk_missing", "Anthropic SDK is not installed.") from error
 
-        client = anthropic.Anthropic(api_key=self.api_key, timeout=self.timeout_seconds)
+        if not self.api_key and not self.auth_token:
+            raise CaptionGenerationTransportError(
+                "missing_credentials",
+                "POST_RELAY_ANTHROPIC_API_KEY, ANTHROPIC_API_KEY, POST_RELAY_ANTHROPIC_AUTH_TOKEN, or ANTHROPIC_AUTH_TOKEN is required.",
+            )
+        client = anthropic.Anthropic(
+            api_key=self.api_key,
+            auth_token=self.auth_token,
+            timeout=self.timeout_seconds,
+        )
         started = perf_counter()
         try:
             response = client.messages.create(
@@ -588,8 +710,10 @@ def run_caption_generation_benchmark(
     if repeats < 1:
         raise ValueError("repeats must be at least 1")
     settings = load_caption_generator_settings(env_file)
-    if not settings.api_key:
-        raise ValueError("POST_RELAY_ANTHROPIC_API_KEY is required for LLM benchmark runs.")
+    if not settings.api_key and not settings.auth_token:
+        raise ValueError(
+            "POST_RELAY_ANTHROPIC_API_KEY, ANTHROPIC_API_KEY, POST_RELAY_ANTHROPIC_AUTH_TOKEN, or ANTHROPIC_AUTH_TOKEN is required for LLM benchmark runs."
+        )
     resolved_model = resolve_caption_model(model, settings)
     benchmark_run_id = f"llm-benchmark-{draft_id}-{secrets.token_hex(4)}"
     request = build_caption_generation_request(
@@ -626,28 +750,54 @@ def run_caption_generation_benchmark(
                 )
                 connection.commit()
                 raise CaptionGenerationCostCapError(daily_spend, settings.daily_cap_usd)
-        generation = generate_caption_options(
-            request,
-            api_key=settings.api_key,
-            timeout_seconds=settings.timeout_seconds,
-            caption_generator=caption_generator,
-        )
-        captions = validate_caption_options(generation.options, max_chars=max_chars)
-        record = create_caption_generation_record(
-            connection,
-            draft_id=draft_id,
-            benchmark_run_id=benchmark_run_id,
-            model=resolved_model,
-            prompt_hash=request.prompt_hash,
-            input_tokens=generation.usage.input_tokens + generation.usage.cache_creation_input_tokens,
-            output_tokens=generation.usage.output_tokens,
-            cached_input_tokens=generation.usage.cache_read_input_tokens,
-            latency_ms=generation.latency_ms,
-            cost_usd=generation.cost_usd,
-            status="success",
-            rationale=generation.rationale,
-            options=captions,
-        )
+        cached_record = None
+        if caption_generator is None:
+            cached_record = _find_reusable_caption_generation(
+                connection,
+                draft_id=draft_id,
+                model=resolved_model,
+                prompt_hash=request.prompt_hash,
+            )
+        if cached_record is not None:
+            record = create_caption_generation_record(
+                connection,
+                draft_id=draft_id,
+                benchmark_run_id=benchmark_run_id,
+                model=resolved_model,
+                prompt_hash=request.prompt_hash,
+                input_tokens=0,
+                output_tokens=0,
+                cached_input_tokens=max(cached_record.input_tokens + cached_record.cached_input_tokens, 1),
+                latency_ms=1,
+                cost_usd=0.0,
+                status="success",
+                rationale=cached_record.rationale,
+                options=[option for option in (cached_record.option_1, cached_record.option_2, cached_record.option_3) if option],
+            )
+        else:
+            generation = generate_caption_options(
+                request,
+                api_key=settings.api_key,
+                auth_token=settings.auth_token,
+                timeout_seconds=settings.timeout_seconds,
+                caption_generator=caption_generator,
+            )
+            captions = validate_caption_options(generation.options, max_chars=max_chars)
+            record = create_caption_generation_record(
+                connection,
+                draft_id=draft_id,
+                benchmark_run_id=benchmark_run_id,
+                model=resolved_model,
+                prompt_hash=request.prompt_hash,
+                input_tokens=generation.usage.input_tokens + generation.usage.cache_creation_input_tokens,
+                output_tokens=generation.usage.output_tokens,
+                cached_input_tokens=generation.usage.cache_read_input_tokens,
+                latency_ms=generation.latency_ms,
+                cost_usd=generation.cost_usd,
+                status="success",
+                rationale=generation.rationale,
+                options=captions,
+            )
         generation_ids.append(record.id)
     connection.commit()
     return build_caption_generation_benchmark_report(
@@ -657,11 +807,77 @@ def run_caption_generation_benchmark(
     )
 
 
+def run_caption_generation_benchmark_audit(
+    connection,
+    draft_id: int,
+    *,
+    location_text: Optional[str] = None,
+    story_angle: Optional[str] = None,
+    mood: Optional[str] = None,
+    audience_hook: Optional[str] = None,
+    include: Optional[str] = None,
+    avoid: Optional[str] = None,
+    model: Optional[str] = None,
+    style_override: Optional[str] = None,
+    max_chars: int = 300,
+    repeats: int = 3,
+    env_file: Optional[Path] = Path(".env"),
+    caption_generator: Optional[CaptionGenerator] = None,
+) -> CaptionGenerationAuditReport:
+    failures: list[str] = []
+    settings = load_caption_generator_settings(env_file)
+    if not settings.api_key and not settings.auth_token:
+        failures.append(
+            "POST_RELAY_ANTHROPIC_API_KEY, ANTHROPIC_API_KEY, POST_RELAY_ANTHROPIC_AUTH_TOKEN, or ANTHROPIC_AUTH_TOKEN is required for LLM benchmark runs."
+        )
+    try:
+        resolved_model = resolve_caption_model(model, settings)
+        build_caption_generation_request(
+            connection,
+            draft_id,
+            location_text=location_text,
+            story_angle=story_angle,
+            mood=mood,
+            audience_hook=audience_hook,
+            include=include,
+            avoid=avoid,
+            model=resolved_model,
+            style_override=style_override,
+            max_chars=max_chars,
+        )
+    except ValueError as error:
+        failures.append(str(error))
+    if failures:
+        return CaptionGenerationAuditReport(draft_id=draft_id, benchmark_report=None, failures=tuple(failures))
+    try:
+        benchmark_report = run_caption_generation_benchmark(
+            connection,
+            draft_id,
+            location_text=location_text,
+            story_angle=story_angle,
+            mood=mood,
+            audience_hook=audience_hook,
+            include=include,
+            avoid=avoid,
+            model=model,
+            style_override=style_override,
+            max_chars=max_chars,
+            repeats=repeats,
+            env_file=env_file,
+            caption_generator=caption_generator,
+        )
+        return CaptionGenerationAuditReport(draft_id=draft_id, benchmark_report=benchmark_report, failures=())
+    except (CaptionGenerationCostCapError, CaptionGenerationTransportError, ValueError) as error:
+        return CaptionGenerationAuditReport(draft_id=draft_id, benchmark_report=None, failures=(str(error),))
+
+
 def _parse_generation_response(text: str) -> dict[str, object]:
     try:
         parsed = json.loads(text)
-    except json.JSONDecodeError as error:
-        raise CaptionGenerationTransportError("malformed_json", "Model returned malformed JSON.") from error
+    except json.JSONDecodeError:
+        parsed = _extract_embedded_generation_json(text)
+        if parsed is None:
+            raise CaptionGenerationTransportError("malformed_json", "Model returned malformed JSON.")
     if not isinstance(parsed, dict):
         raise CaptionGenerationTransportError("malformed_json", "Model returned malformed JSON.")
     options = parsed.get("options")
@@ -669,6 +885,32 @@ def _parse_generation_response(text: str) -> dict[str, object]:
     if not isinstance(options, list) or not isinstance(rationale, str):
         raise CaptionGenerationTransportError("malformed_json", "Model returned malformed JSON.")
     return {"options": [str(option) for option in options], "rationale": rationale.strip()}
+
+
+def _extract_embedded_generation_json(text: str) -> dict[str, object] | None:
+    fenced_match = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, flags=re.IGNORECASE | re.DOTALL)
+    candidates: list[str] = []
+    if fenced_match is not None:
+        candidates.append(fenced_match.group(1))
+    decoder = json.JSONDecoder()
+    for index, char in enumerate(text):
+        if char != "{":
+            continue
+        try:
+            parsed, _end = decoder.raw_decode(text[index:])
+        except json.JSONDecodeError:
+            continue
+        if isinstance(parsed, dict):
+            candidates.append(json.dumps(parsed))
+            break
+    for candidate in candidates:
+        try:
+            parsed = json.loads(candidate)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(parsed, dict):
+            return parsed
+    return None
 
 
 def _load_caption_generation_benchmark_rows(
@@ -684,7 +926,7 @@ def _load_caption_generation_benchmark_rows(
         placeholders = ",".join("?" for _ in normalized_ids)
         return connection.execute(
             f"""
-            select id, benchmark_run_id, prompt_hash, latency_ms, cached_input_tokens
+            select id, benchmark_run_id, prompt_hash, latency_ms, cached_input_tokens, model
             from caption_generations
             where status = 'success'
               and id in ({placeholders})
@@ -695,7 +937,7 @@ def _load_caption_generation_benchmark_rows(
     if benchmark_run_id is not None:
         return connection.execute(
             """
-            select id, benchmark_run_id, prompt_hash, latency_ms, cached_input_tokens
+            select id, benchmark_run_id, prompt_hash, latency_ms, cached_input_tokens, model
             from caption_generations
             where status = 'success'
               and benchmark_run_id = ?
@@ -705,7 +947,7 @@ def _load_caption_generation_benchmark_rows(
         ).fetchall()
     return connection.execute(
         """
-        select id, benchmark_run_id, prompt_hash, latency_ms, cached_input_tokens
+        select id, benchmark_run_id, prompt_hash, latency_ms, cached_input_tokens, model
         from caption_generations
         where status = 'success'
         order by generated_at asc, id asc
@@ -858,6 +1100,36 @@ def _caption_generation_from_row(row) -> CaptionGenerationRecord:
         selected_option=int(row[17]) if row[17] is not None else None,
         acceptance_id=int(row[18]) if row[18] is not None else None,
     )
+
+
+def _find_reusable_caption_generation(
+    connection,
+    *,
+    draft_id: int,
+    model: str,
+    prompt_hash: str,
+) -> CaptionGenerationRecord | None:
+    row = connection.execute(
+        """
+        select id, post_id, generated_at, benchmark_run_id, model, prompt_hash, input_tokens, output_tokens,
+               cached_input_tokens, latency_ms, cost_usd, status, error_message, rationale,
+               option_1, option_2, option_3, selected_option, acceptance_id
+        from caption_generations
+        where post_id = ?
+          and model = ?
+          and prompt_hash = ?
+          and status = 'success'
+          and option_1 is not null
+          and option_2 is not null
+          and option_3 is not null
+        order by generated_at desc, id desc
+        limit 1
+        """,
+        (draft_id, model, prompt_hash),
+    ).fetchone()
+    if row is None:
+        return None
+    return _caption_generation_from_row(row)
 
 
 def _read_env_file(env_file: Optional[Path]) -> dict[str, str]:

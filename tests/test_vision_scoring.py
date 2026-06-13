@@ -10,6 +10,7 @@ from post_relay.cli import app
 from post_relay.db import connect_db, initialize_db
 from post_relay.recommendations import build_candidate_rankings
 from post_relay.vision import (
+    benchmark_vision_index_audit,
     benchmark_vision_index,
     build_candidate_near_duplicate_report,
     build_vision_status,
@@ -17,6 +18,7 @@ from post_relay.vision import (
     index_vision_features,
     prepare_vision_model_assets,
     render_candidate_near_duplicate_report,
+    render_vision_benchmark_audit_report,
     render_vision_benchmark_report,
     render_vision_status,
     VisionSetupResult,
@@ -252,6 +254,33 @@ def test_benchmark_vision_index_warns_when_corpus_is_too_small(tmp_path: Path):
     assert any("not directly evaluable" in warning for warning in report.warnings)
 
 
+def test_benchmark_vision_index_audit_collects_missing_photo_failure(tmp_path: Path):
+    connection = connect_db(tmp_path / "post_relay.sqlite")
+    initialize_db(connection)
+
+    report = benchmark_vision_index_audit(connection, model_id="basic_local_v1", sample_size=10)
+    rendered = render_vision_benchmark_audit_report(report)
+
+    assert report.ac5_2_status == "FAIL"
+    assert report.benchmark_report is None
+    assert report.failures == ["No photos are available to benchmark."]
+    assert "Vision benchmark audit" in rendered
+
+
+def test_benchmark_vision_index_audit_wraps_successful_benchmark(tmp_path: Path):
+    connection = connect_db(tmp_path / "post_relay.sqlite")
+    initialize_db(connection)
+    photo_path = tmp_path / "scene.png"
+    _make_checkerboard(photo_path)
+    _seed_photo(connection, photo_id=1, path=photo_path)
+
+    report = benchmark_vision_index_audit(connection, model_id="basic_local_v1", sample_size=1, target_photo_count=1)
+
+    assert report.benchmark_report is not None
+    assert report.ac5_2_status in {"PASS", "FAIL"}
+    assert report.failures == []
+
+
 def test_candidate_near_duplicate_report_flags_similar_pairs(tmp_path: Path):
     connection = connect_db(tmp_path / "post_relay.sqlite")
     initialize_db(connection)
@@ -473,6 +502,40 @@ def test_cli_vision_benchmark_writes_json_artifact(tmp_path: Path, monkeypatch):
     assert "Benchmark run: vision-benchmark-basic_local_v1-abc12345" in result.output
     assert "Benchmark JSON written to" in result.output
     assert json_path.exists()
+
+
+def test_cli_vision_benchmark_audit_writes_fail_json_artifact(tmp_path: Path):
+    db_path = tmp_path / "post_relay.sqlite"
+    connection = connect_db(db_path)
+    initialize_db(connection)
+    config_path = tmp_path / "photo_sources.yaml"
+    config_path.write_text("vision:\n  model_cache_dir: " + (tmp_path / "models").as_posix(), encoding="utf-8")
+    json_path = tmp_path / "artifacts" / "vision-benchmark.json"
+
+    result = runner.invoke(
+        app,
+        [
+            "vision",
+            "benchmark-audit",
+            "--model",
+            "basic_local_v1",
+            "--sample-size",
+            "12",
+            "--config",
+            str(config_path),
+            "--json-out",
+            str(json_path),
+            "--db",
+            str(db_path),
+        ],
+    )
+
+    payload = __import__("json").loads(json_path.read_text(encoding="utf-8"))
+    assert result.exit_code == 2
+    assert "Vision benchmark audit" in result.output
+    assert "Benchmark audit JSON written to" in result.output
+    assert payload["ac5_2_status"] == "FAIL"
+    assert payload["failures"] == ["No photos are available to benchmark."]
 
 
 def _make_checkerboard(path: Path):

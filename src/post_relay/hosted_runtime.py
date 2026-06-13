@@ -4,6 +4,7 @@ import base64
 from dataclasses import dataclass
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+import hashlib
 from io import BytesIO
 import json
 from pathlib import Path
@@ -19,6 +20,7 @@ from post_relay.hosted_api import (
     HostedPublishExecutionResult,
     HostedPublishJob,
     HostedWorkerBatchResult,
+    build_hosted_meta_key_status,
     check_hosted_media_storage_ready,
     check_hosted_publish_queue_broker_ready,
     HostedWorkerRunResult,
@@ -31,6 +33,7 @@ from post_relay.hosted_api import (
     initialize_hosted_runtime_db,
     run_hosted_publish_worker_batch,
     run_hosted_publish_worker_once,
+    summarize_hosted_service_health,
     sync_hosted_meta_key_versions,
 )
 
@@ -112,6 +115,136 @@ class HostedLocalSmokeReport:
     worker_status: str
     final_draft_status: str
     publish_attempt_status: str
+
+
+@dataclass(frozen=True)
+class HostedMetaKmsAuditReport:
+    generated_at: str
+    db_path: str
+    meta_kms_provider: str
+    provider_mode: str
+    provider_reference: Optional[str]
+    kms_backed: bool
+    active_dek_version: int
+    rotation_compliance: dict[str, Any]
+    available_provider_versions: list[int]
+    available_provider_references: dict[str, Optional[str]]
+    kms_round_trip_verified: bool
+    verified_provider_versions: list[int]
+    failures: tuple[str, ...]
+
+    @property
+    def ac11_2_status(self) -> str:
+        return "PASS" if not self.failures else "FAIL"
+
+    def to_payload(self) -> dict[str, Any]:
+        return {
+            "generated_at": self.generated_at,
+            "db_path": self.db_path,
+            "meta_kms_provider": self.meta_kms_provider,
+            "provider_mode": self.provider_mode,
+            "provider_reference": self.provider_reference,
+            "kms_backed": self.kms_backed,
+            "active_dek_version": self.active_dek_version,
+            "rotation_compliance": self.rotation_compliance,
+            "available_provider_versions": self.available_provider_versions,
+            "available_provider_references": self.available_provider_references,
+            "kms_round_trip_verified": self.kms_round_trip_verified,
+            "verified_provider_versions": self.verified_provider_versions,
+            "failures": list(self.failures),
+            "ac11_2_status": self.ac11_2_status,
+        }
+
+
+@dataclass(frozen=True)
+class HostedSloAuditReport:
+    generated_at: str
+    db_path: str
+    window_days: int
+    target_availability: float
+    observed_availability: float
+    total_checks: int
+    successful_checks: int
+    failed_checks: int
+    average_latency_ms: Optional[float]
+    oldest_observation: Optional[dict[str, Any]]
+    latest_observation: Optional[dict[str, Any]]
+    coverage_span_days: float
+    latest_import: Optional[dict[str, Any]]
+    failure_kinds: tuple[str, ...]
+    missing_health_observations: bool
+    insufficient_coverage_span: bool
+    missing_latest_import: bool
+    failures: tuple[str, ...]
+
+    @property
+    def ac11_5_status(self) -> str:
+        return "PASS" if not self.failures else "FAIL"
+
+    def to_payload(self) -> dict[str, Any]:
+        return {
+            "generated_at": self.generated_at,
+            "db_path": self.db_path,
+            "window_days": self.window_days,
+            "target_availability": self.target_availability,
+            "observed_availability": self.observed_availability,
+            "total_checks": self.total_checks,
+            "successful_checks": self.successful_checks,
+            "failed_checks": self.failed_checks,
+            "average_latency_ms": self.average_latency_ms,
+            "oldest_observation": self.oldest_observation,
+            "latest_observation": self.latest_observation,
+            "coverage_span_days": self.coverage_span_days,
+            "latest_import": self.latest_import,
+            "failure_kinds": list(self.failure_kinds),
+            "missing_health_observations": self.missing_health_observations,
+            "insufficient_coverage_span": self.insufficient_coverage_span,
+            "missing_latest_import": self.missing_latest_import,
+            "failures": list(self.failures),
+            "ac11_5_status": self.ac11_5_status,
+        }
+
+
+@dataclass(frozen=True)
+class HostedTenantIsolationAuditReport:
+    generated_at: str
+    db_path: str
+    local_checks: dict[str, bool]
+    external_attestation_present: bool
+    external_attestation_sha256: Optional[str]
+    external_attestation_fields: dict[str, str]
+    external_attestation_evidence_sha256: Optional[str]
+    failure_kinds: tuple[str, ...]
+    missing_external_attestation: bool
+    incomplete_external_attestation: bool
+    external_attestation_failures: tuple[str, ...]
+    failures: tuple[str, ...]
+
+    @property
+    def local_checks_passed(self) -> bool:
+        return bool(self.local_checks) and all(self.local_checks.values())
+
+    @property
+    def ac11_3_status(self) -> str:
+        return "PASS" if self.local_checks_passed and self.external_attestation_present and not self.failures else "FAIL"
+
+    def to_payload(self) -> dict[str, Any]:
+        return {
+            "generated_at": self.generated_at,
+            "db_path": self.db_path,
+            "local_checks": self.local_checks,
+            "local_checks_passed": self.local_checks_passed,
+            "external_attestation_present": self.external_attestation_present,
+            "external_attestation_sha256": self.external_attestation_sha256,
+            "external_attestation_fields": self.external_attestation_fields,
+            "external_attestation_evidence_sha256": self.external_attestation_evidence_sha256,
+            "failure_kinds": list(self.failure_kinds),
+            "missing_external_attestation": self.missing_external_attestation,
+            "incomplete_external_attestation": self.incomplete_external_attestation,
+            "external_attestation_failures": list(self.external_attestation_failures),
+            "failures": list(self.failures),
+            "ac11_3_status": self.ac11_3_status,
+        }
 
 
 class HostedRedisPublishQueueClient:
@@ -828,6 +961,603 @@ def render_hosted_runtime_bootstrap_report(report: HostedRuntimeBootstrapReport)
             f"bucket_created: {report.bucket_created}",
         ]
     )
+
+
+def build_hosted_meta_kms_audit_report(
+    settings: HostedRuntimeSettings,
+    *,
+    kms_client: Optional[Any] = None,
+) -> HostedMetaKmsAuditReport:
+    resolved_kms_client = kms_client if kms_client is not None else _resolve_meta_kms_client(settings)
+    provider = build_hosted_meta_key_provider(
+        master_key=settings.master_key,
+        active_meta_dek_version=settings.meta_active_dek_version,
+        provider_reference=settings.meta_key_provider_reference,
+        key_references=settings.meta_key_references or None,
+        kms_client=resolved_kms_client,
+    )
+    connection = connect_hosted_runtime_db(settings.db_path)
+    initialize_hosted_runtime_db(connection)
+    sync_hosted_meta_key_versions(connection, key_provider=provider)
+    status = build_hosted_meta_key_status(connection, account_id="", key_provider=provider)
+    failures: list[str] = []
+    if settings.meta_kms_provider != "aws_kms":
+        failures.append("Hosted runtime is not configured to use POST_RELAY_HOSTED_META_KMS_PROVIDER=aws_kms.")
+    if status["provider_mode"] != "external_kms_envelope":
+        failures.append(f"Hosted Meta token provider mode is {status['provider_mode']!r}, not 'external_kms_envelope'.")
+    if not status["kms_backed"]:
+        failures.append("Hosted Meta token status is not marked kms_backed.")
+    if not status["provider_reference"]:
+        failures.append("Hosted Meta token provider reference is missing.")
+    if not status["available_provider_versions"]:
+        failures.append("Hosted Meta token provider has no available DEK versions.")
+    missing_references = [
+        version
+        for version, reference in status["available_provider_references"].items()
+        if not reference
+    ]
+    if missing_references:
+        failures.append(
+            "Hosted Meta token provider references are missing for versions: "
+            + ", ".join(str(version) for version in missing_references)
+            + "."
+        )
+    verified_provider_versions, round_trip_failures = _verify_hosted_meta_kms_round_trip(
+        resolved_kms_client,
+        status["available_provider_references"],
+    )
+    if status["provider_mode"] == "external_kms_envelope" and not verified_provider_versions:
+        failures.append("Hosted Meta KMS round-trip verification did not succeed for any configured DEK version.")
+    failures.extend(round_trip_failures)
+    if not bool(status["rotation_compliance"].get("compliant")):
+        failures.append("Hosted Meta key rotation compliance is not currently passing the quarterly window.")
+    failures.extend(_hosted_meta_kms_placeholder_failures(settings))
+    return HostedMetaKmsAuditReport(
+        generated_at=datetime.now(timezone.utc).isoformat(),
+        db_path=settings.db_path.as_posix(),
+        meta_kms_provider=settings.meta_kms_provider,
+        provider_mode=str(status["provider_mode"]),
+        provider_reference=status["provider_reference"],
+        kms_backed=bool(status["kms_backed"]),
+        active_dek_version=int(status["active_dek_version"]),
+        rotation_compliance=dict(status["rotation_compliance"]),
+        available_provider_versions=[int(item) for item in status["available_provider_versions"]],
+        available_provider_references={
+            str(key): (None if value is None else str(value))
+            for key, value in dict(status["available_provider_references"]).items()
+        },
+        kms_round_trip_verified=bool(verified_provider_versions) and not round_trip_failures,
+        verified_provider_versions=verified_provider_versions,
+        failures=tuple(failures),
+    )
+
+
+def _hosted_meta_kms_placeholder_failures(settings: HostedRuntimeSettings) -> list[str]:
+    failures: list[str] = []
+    normalized_master_key = settings.master_key.strip().lower()
+    if normalized_master_key in {"local-hosted-master-key", "file-master-key", "test-master-key", "changeme"}:
+        failures.append("Hosted runtime master key is still using a placeholder local/test value.")
+    if settings.meta_key_references:
+        for version, reference in settings.meta_key_references.items():
+            normalized_reference = str(reference).strip().lower()
+            if "123456789012" in normalized_reference:
+                failures.append(
+                    f"Hosted Meta key reference for version {version} still uses the placeholder AWS account id 123456789012."
+                )
+    return failures
+
+
+def _verify_hosted_meta_kms_round_trip(
+    kms_client: Optional[Any],
+    provider_references: Mapping[Any, Any],
+) -> tuple[list[int], list[str]]:
+    if not provider_references:
+        return [], []
+    if kms_client is None:
+        return [], ["Hosted Meta KMS client is unavailable for external round-trip verification."]
+    verified_versions: list[int] = []
+    failures: list[str] = []
+    for raw_version, raw_reference in provider_references.items():
+        if not raw_reference:
+            continue
+        version = int(raw_version)
+        reference = str(raw_reference)
+        context = {
+            "account_id": "kms-audit",
+            "dek_version": version,
+            "purpose": "hosted_meta_kms_audit",
+        }
+        try:
+            generated = kms_client.generate_data_key(key_reference=reference, context=context, length=32)
+            plaintext = generated.get("plaintext")
+            ciphertext = generated.get("ciphertext")
+            if not isinstance(plaintext, bytes) or len(plaintext) != 32:
+                raise HostedApiError("Generated data key plaintext was missing or invalid.")
+            if not isinstance(ciphertext, bytes) or not ciphertext:
+                raise HostedApiError("Generated data key ciphertext was missing or invalid.")
+            decrypted = kms_client.decrypt_data_key(
+                key_reference=reference,
+                ciphertext=ciphertext,
+                context=context,
+            )
+            if not isinstance(decrypted, bytes) or len(decrypted) != 32:
+                raise HostedApiError("Decrypted data key plaintext was missing or invalid.")
+            if decrypted != plaintext:
+                raise HostedApiError("Decrypted data key does not match the generated plaintext.")
+        except Exception as error:
+            failures.append(f"Hosted Meta KMS round-trip failed for version {version}: {error}")
+            continue
+        verified_versions.append(version)
+    return verified_versions, failures
+
+
+def render_hosted_meta_kms_audit_report(report: HostedMetaKmsAuditReport) -> str:
+    lines = [
+        "Hosted Meta KMS Audit",
+        f"ac11_2_status: {report.ac11_2_status}",
+        f"meta_kms_provider: {report.meta_kms_provider}",
+        f"provider_mode: {report.provider_mode}",
+        f"provider_reference: {report.provider_reference or '<none>'}",
+        f"kms_backed: {report.kms_backed}",
+        f"kms_round_trip_verified: {report.kms_round_trip_verified}",
+        f"active_dek_version: {report.active_dek_version}",
+        f"rotation_compliance: {report.rotation_compliance.get('compliant')}",
+    ]
+    if report.failures:
+        lines.extend(f"- {failure}" for failure in report.failures)
+    return "\n".join(lines)
+
+
+def build_hosted_tenant_attestation_template(*, db_path: Path) -> str:
+    return "\n".join(
+        [
+            "# Hosted Tenant Isolation External Attestation",
+            "",
+            f"Database path observed during local audit: {db_path.expanduser().as_posix()}",
+            "",
+            "## Fill in before rerunning tenant-isolation-audit",
+            "- Assessor / firm:",
+            "- Assessment date:",
+            "- Scope:",
+            "- Environment / deployment tested:",
+            "- Authentication model verified:",
+            "- Cross-tenant draft/media access attempts performed:",
+            "- Cross-tenant publish history / worker visibility attempts performed:",
+            "- Key rotation / token isolation checks performed:",
+            "- Findings summary:",
+            "- Residual risks / notes:",
+            "- Evidence reference:",
+            "- Conclusion: PASS only if no cross-tenant data exposure was observed.",
+            "",
+            "Attach any supporting report excerpts or links below.",
+        ]
+    )
+
+
+def write_hosted_tenant_attestation_template(text: str, output_path: Path) -> Path:
+    destination = output_path.expanduser()
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    destination.write_text(text.rstrip() + "\n", encoding="utf-8")
+    return destination
+
+
+def _hosted_tenant_attestation_complete(attestation_text: str) -> bool:
+    return not _hosted_tenant_attestation_failures(attestation_text)
+
+
+def _hosted_tenant_attestation_failures(attestation_text: str) -> list[str]:
+    text = attestation_text.strip()
+    if not text:
+        return ["External pen-test attestation body is empty."]
+    required_prefixes = (
+        "- Assessor / firm:",
+        "- Assessment date:",
+        "- Scope:",
+        "- Environment / deployment tested:",
+        "- Authentication model verified:",
+        "- Cross-tenant draft/media access attempts performed:",
+        "- Cross-tenant publish history / worker visibility attempts performed:",
+        "- Key rotation / token isolation checks performed:",
+        "- Findings summary:",
+        "- Residual risks / notes:",
+        "- Evidence reference:",
+        "- Conclusion:",
+    )
+    failures: list[str] = []
+    for prefix in required_prefixes:
+        matched_line = next((line for line in text.splitlines() if line.strip().startswith(prefix)), None)
+        if matched_line is None:
+            failures.append(f"External pen-test attestation section is missing: {prefix}")
+            continue
+        if matched_line.strip() == prefix:
+            failures.append(f"External pen-test attestation section is blank: {prefix}")
+    if "## Fill in before rerunning tenant-isolation-audit" in text:
+        failures.append("External pen-test attestation still contains the generated template instructions.")
+    return failures
+
+
+def _parse_hosted_tenant_attestation_fields(attestation_text: str) -> dict[str, str]:
+    placeholder_values = {
+        "conclusion": "PASS only if no cross-tenant data exposure was observed.",
+    }
+    prefixes = {
+        "- Assessor / firm:": "assessor_firm",
+        "- Assessment date:": "assessment_date",
+        "- Scope:": "scope",
+        "- Environment / deployment tested:": "environment_tested",
+        "- Authentication model verified:": "authentication_model_verified",
+        "- Cross-tenant draft/media access attempts performed:": "draft_media_attempts",
+        "- Cross-tenant publish history / worker visibility attempts performed:": "worker_visibility_attempts",
+        "- Key rotation / token isolation checks performed:": "key_rotation_checks",
+        "- Findings summary:": "findings_summary",
+        "- Residual risks / notes:": "residual_risks_notes",
+        "- Evidence reference:": "evidence_reference",
+        "- Conclusion:": "conclusion",
+    }
+    parsed: dict[str, str] = {}
+    for line in attestation_text.splitlines():
+        stripped = line.strip()
+        for prefix, key in prefixes.items():
+            if stripped.startswith(prefix):
+                value = stripped[len(prefix) :].strip()
+                if value and placeholder_values.get(key) != value:
+                    parsed[key] = value
+                break
+    return parsed
+
+
+def _resolve_hosted_tenant_evidence_sha256(reference: str | None, *, source_path: Path | None) -> str | None:
+    if not reference:
+        return None
+    if "://" in reference and not reference.startswith("file://"):
+        return None
+    candidate = Path(reference.replace("file://", "")).expanduser()
+    if not candidate.is_absolute() and source_path is not None:
+        candidate = source_path.expanduser().parent / candidate
+    if not candidate.is_file():
+        return None
+    return hashlib.sha256(candidate.read_bytes()).hexdigest()
+
+
+def build_hosted_meta_kms_audit_error_report(
+    *,
+    failure: str,
+    db_path: str = "<unresolved>",
+    meta_kms_provider: str = "unconfigured",
+) -> HostedMetaKmsAuditReport:
+    return HostedMetaKmsAuditReport(
+        generated_at=datetime.now(timezone.utc).isoformat(),
+        db_path=db_path,
+        meta_kms_provider=meta_kms_provider,
+        provider_mode="unconfigured",
+        provider_reference=None,
+        kms_backed=False,
+        active_dek_version=0,
+        rotation_compliance={"compliant": False, "reason": "runtime configuration unavailable"},
+        available_provider_versions=[],
+        available_provider_references={},
+        kms_round_trip_verified=False,
+        verified_provider_versions=[],
+        failures=(failure,),
+    )
+
+
+def build_hosted_slo_audit_report(*, db_path: Path, window_days: int = 30) -> HostedSloAuditReport:
+    connection = connect_hosted_runtime_db(db_path)
+    initialize_hosted_runtime_db(connection)
+    summary = summarize_hosted_service_health(connection, window_days=window_days)
+    failures: list[str] = []
+    failure_kinds: list[str] = []
+    if int(summary["window_days"]) < 30:
+        failure_kinds.append("window_too_short")
+        failures.append("SLO audit window is shorter than the required 30-day evidence window.")
+    missing_health_observations = int(summary["total_checks"]) <= 0
+    if missing_health_observations:
+        failure_kinds.append("missing_health_observations")
+        failures.append("Hosted service health observations are missing for the requested SLO window.")
+    required_span_days = max(float(window_days) - 1.0, 0.0)
+    insufficient_coverage_span = float(summary["coverage_span_days"]) < required_span_days
+    if insufficient_coverage_span:
+        failure_kinds.append("insufficient_coverage_span")
+        failures.append(
+            f"Hosted service health observations cover only {summary['coverage_span_days']:.2f} days; at least {required_span_days:.2f} days are required."
+        )
+    latest_import = summary.get("latest_import")
+    missing_latest_import = latest_import is None
+    if missing_latest_import:
+        failure_kinds.append("missing_latest_import")
+        failures.append("Hosted service health import provenance is missing for the requested SLO window.")
+    else:
+        if not latest_import.get("source_path"):
+            failure_kinds.append("incomplete_latest_import")
+            failures.append("Hosted service health import source_path is missing.")
+        if not latest_import.get("source_sha256"):
+            failure_kinds.append("incomplete_latest_import")
+            failures.append("Hosted service health import source_sha256 is missing.")
+        if int(latest_import.get("imported_count") or 0) <= 0:
+            failure_kinds.append("incomplete_latest_import")
+            failures.append("Hosted service health import imported_count is not positive.")
+    if float(summary["observed_availability"]) < float(summary["target_availability"]):
+        failure_kinds.append("availability_below_target")
+        failures.append(
+            f"Observed availability {summary['observed_availability']!r} is below target {summary['target_availability']!r}."
+        )
+    return HostedSloAuditReport(
+        generated_at=datetime.now(timezone.utc).isoformat(),
+        db_path=db_path.expanduser().as_posix(),
+        window_days=int(summary["window_days"]),
+        target_availability=float(summary["target_availability"]),
+        observed_availability=float(summary["observed_availability"]),
+        total_checks=int(summary["total_checks"]),
+        successful_checks=int(summary["successful_checks"]),
+        failed_checks=int(summary["failed_checks"]),
+        average_latency_ms=None if summary["average_latency_ms"] is None else float(summary["average_latency_ms"]),
+        oldest_observation=None if summary["oldest_observation"] is None else dict(summary["oldest_observation"]),
+        latest_observation=None if summary["latest_observation"] is None else dict(summary["latest_observation"]),
+        coverage_span_days=float(summary["coverage_span_days"]),
+        latest_import=None if latest_import is None else dict(latest_import),
+        failure_kinds=tuple(dict.fromkeys(failure_kinds)),
+        missing_health_observations=missing_health_observations,
+        insufficient_coverage_span=insufficient_coverage_span,
+        missing_latest_import=missing_latest_import,
+        failures=tuple(failures),
+    )
+
+
+def build_hosted_tenant_isolation_audit_report(
+    settings: HostedRuntimeSettings,
+    *,
+    external_attestation_text: Optional[str] = None,
+    external_attestation_source_path: Optional[Path] = None,
+    extra_failures: tuple[str, ...] = (),
+) -> HostedTenantIsolationAuditReport:
+    attestation_text = (external_attestation_text or "").strip()
+    attestation_complete = _hosted_tenant_attestation_complete(attestation_text)
+    attestation_failures = _hosted_tenant_attestation_failures(attestation_text)
+    attestation_fields = _parse_hosted_tenant_attestation_fields(attestation_text)
+    attestation_evidence_sha256 = _resolve_hosted_tenant_evidence_sha256(
+        attestation_fields.get("evidence_reference"),
+        source_path=external_attestation_source_path,
+    )
+    missing_external_attestation = not bool(attestation_text)
+    incomplete_external_attestation = bool(attestation_text) and not attestation_complete
+    audit_suffix = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S%f")
+    first_email = f"tenant-a-{audit_suffix}@example.com"
+    second_email = f"tenant-b-{audit_suffix}@example.com"
+    first_page_id = f"page-a-{audit_suffix}"
+    first_instagram_account_id = f"ig-a-{audit_suffix}"
+
+    def fake_publish_executor(_job: HostedPublishJob) -> HostedPublishExecutionResult:
+        return HostedPublishExecutionResult(
+            published_media_id="ig-tenant-isolation-published",
+            published_url="https://instagram.example/p/tenant-isolation",
+            status_message="Tenant isolation smoke publish succeeded.",
+        )
+
+    app = create_hosted_api_app(
+        db_path=settings.db_path,
+        master_key=settings.master_key,
+        publish_executor=fake_publish_executor,
+        stripe_webhook_secret="whsec_local_tenant_isolation_audit",
+    )
+    with TestClient(app) as client:
+        first = _require_smoke_response(
+            client.post(
+                "/api/accounts/signup",
+                json={"email": first_email, "password": "correct-horse-battery"},
+            ),
+            step="first tenant signup",
+        )
+        second = _require_smoke_response(
+            client.post(
+                "/api/accounts/signup",
+                json={"email": second_email, "password": "correct-horse-battery"},
+            ),
+            step="second tenant signup",
+        )
+        first_auth = {"Authorization": f"Bearer {first['api_token']}"}
+        second_auth = {"Authorization": f"Bearer {second['api_token']}"}
+
+        first_connect = _require_smoke_response(
+            client.post(
+                "/api/connect/meta",
+                headers=first_auth,
+                json={
+                    "access_token": "ig-secret-token-a",
+                    "page_id": first_page_id,
+                    "instagram_account_id": first_instagram_account_id,
+                    "status": "active",
+                },
+            ),
+            step="first tenant meta connect",
+        )
+        _require_smoke_response(
+            client.post(
+                "/api/security/meta-token-rotate",
+                headers=first_auth,
+                json={"target_dek_version": 2, "note": "tenant isolation local audit"},
+            ),
+            step="first tenant key rotation",
+        )
+        upload = _require_smoke_response(
+            client.post(
+                "/api/media/uploads",
+                headers=first_auth,
+                json={
+                    "items": [
+                        {"filename": "a1.png", "content_base64": _smoke_png_base64(), "content_type": "image/png"},
+                        {"filename": "a2.png", "content_base64": _smoke_png_base64(), "content_type": "image/png"},
+                    ]
+                },
+            ),
+            step="first tenant media upload",
+        )
+        draft = _require_smoke_response(
+            client.post(
+                "/api/drafts",
+                headers=first_auth,
+                json={"media_asset_ids": [item["asset_id"] for item in upload["items"]], "post_type": "carousel"},
+            ),
+            step="first tenant draft create",
+        )
+        draft_id = draft["draft_id"]
+        cross_tenant_draft = client.get(f"/api/drafts/{draft_id}", headers=second_auth)
+        cross_tenant_attempts = client.get(f"/api/drafts/{draft_id}/publish-attempts", headers=second_auth)
+        _require_smoke_response(
+            client.post(f"/api/drafts/{draft_id}/submit-review", headers=first_auth),
+            step="submit review",
+        )
+        _require_smoke_response(
+            client.post(f"/api/drafts/{draft_id}/approve-content", headers=first_auth, json={}),
+            step="approve content",
+        )
+        _require_smoke_response(
+            client.post(
+                f"/api/drafts/{draft_id}/schedule",
+                headers=first_auth,
+                json={"scheduled_for": (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat(timespec="seconds")},
+            ),
+            step="schedule publish",
+        )
+        _require_smoke_response(
+            client.post(f"/api/drafts/{draft_id}/approve-publish", headers=first_auth, json={}),
+            step="approve publish",
+        )
+        queued = _require_smoke_response(
+            client.post(
+                f"/api/drafts/{draft_id}/publish",
+                headers=first_auth,
+                json={"execute": True, "meta_connection_id": first_connect["connection_id"]},
+            ),
+            step="queue publish",
+        )
+        _require_smoke_response(
+            client.post("/api/worker/publish/run-once"),
+            step="worker publish run",
+        )
+        first_runs = _require_smoke_response(client.get("/api/worker/publish/runs", headers=first_auth), step="first tenant worker runs")
+        second_runs = _require_smoke_response(client.get("/api/worker/publish/runs", headers=second_auth), step="second tenant worker runs")
+        first_status = _require_smoke_response(client.get("/api/worker/publish/status", headers=first_auth), step="first tenant worker status")
+        second_status = _require_smoke_response(client.get("/api/worker/publish/status", headers=second_auth), step="second tenant worker status")
+        first_keys = _require_smoke_response(client.get("/api/security/meta-token-keys", headers=first_auth), step="first tenant security status")
+        second_keys = _require_smoke_response(client.get("/api/security/meta-token-keys", headers=second_auth), step="second tenant security status")
+
+    local_checks = {
+        "cross_tenant_draft_read_denied": cross_tenant_draft.status_code == 404,
+        "cross_tenant_publish_attempts_denied": cross_tenant_attempts.status_code == 404,
+        "first_tenant_worker_run_visible": first_runs.get("count") == 1
+        and first_runs.get("items", [{}])[0].get("publish_attempt_id") == queued.get("publish_attempt_id"),
+        "second_tenant_worker_runs_empty": second_runs.get("items") == [],
+        "second_tenant_worker_status_empty": second_status.get("queued_attempt_count") == 0
+        and second_status.get("due_attempt_count") == 0
+        and second_status.get("latest_worker_run") is None,
+        "first_tenant_rotation_visible": first_keys.get("active_dek_version") == 2 and len(first_keys.get("rotations", [])) == 1,
+        "second_tenant_rotation_hidden": second_keys.get("active_dek_version") == 2 and second_keys.get("rotations") == [],
+    }
+    failures = list(extra_failures)
+    failure_kinds: list[str] = []
+    for key, passed in local_checks.items():
+        if not passed:
+            failure_kinds.append("local_checks_failed")
+            failures.append(f"Local tenant-isolation check failed: {key}.")
+    if missing_external_attestation:
+        failure_kinds.append("missing_external_attestation")
+        failures.append("External pen-test attestation is missing.")
+    elif incomplete_external_attestation:
+        failure_kinds.append("incomplete_external_attestation")
+        failures.append("External pen-test attestation is incomplete.")
+        failures.extend(attestation_failures)
+    return HostedTenantIsolationAuditReport(
+        generated_at=datetime.now(timezone.utc).isoformat(),
+        db_path=settings.db_path.as_posix(),
+        local_checks=local_checks,
+        external_attestation_present=attestation_complete,
+        external_attestation_sha256=(
+            hashlib.sha256(attestation_text.encode("utf-8")).hexdigest() if attestation_text else None
+        ),
+        external_attestation_fields=attestation_fields,
+        external_attestation_evidence_sha256=attestation_evidence_sha256,
+        failure_kinds=tuple(dict.fromkeys(failure_kinds)),
+        missing_external_attestation=missing_external_attestation,
+        incomplete_external_attestation=incomplete_external_attestation,
+        external_attestation_failures=tuple(attestation_failures),
+        failures=tuple(failures),
+    )
+
+
+def build_hosted_tenant_isolation_audit_error_report(
+    *,
+    failure: str,
+    db_path: str = "<unresolved>",
+) -> HostedTenantIsolationAuditReport:
+    return HostedTenantIsolationAuditReport(
+        generated_at=datetime.now(timezone.utc).isoformat(),
+        db_path=db_path,
+        local_checks={},
+        external_attestation_present=False,
+        external_attestation_sha256=None,
+        external_attestation_fields={},
+        external_attestation_evidence_sha256=None,
+        failure_kinds=("runtime_error",),
+        missing_external_attestation=False,
+        incomplete_external_attestation=False,
+        external_attestation_failures=(),
+        failures=(failure,),
+    )
+
+
+def render_hosted_tenant_isolation_audit_report(report: HostedTenantIsolationAuditReport) -> str:
+    lines = [
+        "Hosted Tenant Isolation Audit",
+        f"ac11_3_status: {report.ac11_3_status}",
+        f"local_checks_passed: {report.local_checks_passed}",
+        f"external_attestation_present: {report.external_attestation_present}",
+    ]
+    for key, passed in sorted(report.local_checks.items()):
+        lines.append(f"{key}: {passed}")
+    if report.failures:
+        lines.extend(f"- {failure}" for failure in report.failures)
+    return "\n".join(lines)
+
+
+def write_hosted_tenant_isolation_audit_report(report: HostedTenantIsolationAuditReport, output_path: Path) -> Path:
+    destination = output_path.expanduser()
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    destination.write_text(json.dumps(report.to_payload(), indent=2) + "\n", encoding="utf-8")
+    return destination
+
+
+def render_hosted_slo_audit_report(report: HostedSloAuditReport) -> str:
+    lines = [
+        "Hosted SLO Audit",
+        f"ac11_5_status: {report.ac11_5_status}",
+        f"window_days: {report.window_days}",
+        f"target_availability: {report.target_availability}",
+        f"observed_availability: {report.observed_availability}",
+        f"total_checks: {report.total_checks}",
+        f"failed_checks: {report.failed_checks}",
+        f"coverage_span_days: {report.coverage_span_days:.2f}",
+    ]
+    if report.latest_import is not None:
+        lines.append(f"latest_import_source_path: {report.latest_import.get('source_path')}")
+        lines.append(f"latest_imported_count: {report.latest_import.get('imported_count')}")
+    if report.failures:
+        lines.extend(f"- {failure}" for failure in report.failures)
+    return "\n".join(lines)
+
+
+def write_hosted_slo_audit_report(report: HostedSloAuditReport, output_path: Path) -> Path:
+    destination = output_path.expanduser()
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    destination.write_text(json.dumps(report.to_payload(), indent=2) + "\n", encoding="utf-8")
+    return destination
+
+
+def write_hosted_meta_kms_audit_report(report: HostedMetaKmsAuditReport, output_path: Path) -> Path:
+    destination = output_path.expanduser()
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    destination.write_text(json.dumps(report.to_payload(), indent=2) + "\n", encoding="utf-8")
+    return destination
 
 
 def render_hosted_local_smoke_report(report: HostedLocalSmokeReport) -> str:

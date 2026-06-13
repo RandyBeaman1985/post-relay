@@ -3,6 +3,7 @@ from __future__ import annotations
 from contextlib import suppress
 from dataclasses import dataclass, asdict
 from hashlib import sha256
+from io import BytesIO
 import json
 import mimetypes
 from multiprocessing import Process
@@ -14,10 +15,11 @@ import shutil
 import signal
 import socket
 import subprocess
+import tempfile
 import time
 from time import perf_counter
 from typing import Optional
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 from urllib.request import urlopen
 
 from fastapi import FastAPI, HTTPException
@@ -39,6 +41,9 @@ TUNNEL_DEFAULT_TTL_SECONDS = 600
 TUNNEL_DEFAULT_IDLE_SHUTDOWN_SECONDS = 30
 TUNNEL_DEFAULT_PROVIDER = "cloudflared"
 TUNNEL_DEFAULT_PORT_RANGE = (9100, 9199)
+TUNNEL_SMOKE_FETCH_ATTEMPT_TIMEOUT_SECONDS = 5
+TUNNEL_SMOKE_RETRYABLE_HTTP_STATUS_CODES = {502, 503, 504, 530}
+TUNNEL_PUBLIC_DNS_PROPAGATION_TIMEOUT_SECONDS = 10
 
 
 class TunnelStartError(ValueError):
@@ -51,6 +56,19 @@ class ActiveTunnelSessionError(ValueError):
 
 class TunnelSessionNotFound(ValueError):
     pass
+
+
+class TunnelSmokeFetchError(URLError):
+    def __init__(self, message: str, *, smoke_report: "TunnelSmokeReport"):
+        super().__init__(message)
+        self.smoke_report = smoke_report
+
+
+@dataclass(frozen=True)
+class TunnelFetchResult:
+    payload: bytes
+    content_type: str
+    status_code: int
 
 
 @dataclass(frozen=True)
@@ -120,6 +138,7 @@ class TunnelSmokeReport:
     http_status: int
     content_type: str
     content_length: int
+    content_sha256: str
     launch_within_target: bool
     mutation_statement: str = (
         "Smoke run starts and stops a local tunnel session and reads media through the signed public URL. "
@@ -140,9 +159,42 @@ class TunnelSmokeReport:
             f"HTTP status: {self.http_status}",
             f"Content-Type: {self.content_type}",
             f"Content-Length: {self.content_length}",
+            f"Content SHA256: {self.content_sha256 or '<unavailable>'}",
             f"AC6.1 launch target (<=30s): {'PASS' if self.launch_within_target else 'FAIL'}",
             self.mutation_statement,
         ]
+        return "\n".join(lines)
+
+
+@dataclass(frozen=True)
+class TunnelSmokeAuditReport:
+    draft_id: int
+    smoke_report: Optional[TunnelSmokeReport]
+    failures: tuple[str, ...]
+    mutation_statement: str = "Smoke run starts and stops a local tunnel session and reads media through the signed public URL. No Meta publishing endpoints were called."
+
+    @property
+    def ac6_1_status(self) -> str:
+        if self.smoke_report is None:
+            return "FAIL"
+        return "PASS" if self.smoke_report.launch_within_target and not self.failures else "FAIL"
+
+    def to_text(self) -> str:
+        lines = [
+            "Tunnel smoke audit",
+            f"Draft ID: {self.draft_id}",
+            f"AC6.1 launch target (<=30s): {self.ac6_1_status}",
+        ]
+        if self.smoke_report is not None:
+            lines.append(f"Smoke run: {self.smoke_report.smoke_run_id}")
+            lines.append(f"Requested provider: {self.smoke_report.requested_provider}")
+            lines.append(f"Provider: {self.smoke_report.provider}")
+            lines.append(f"Public URL prefix: {self.smoke_report.public_url_prefix}")
+            lines.append(f"Media URL: {self.smoke_report.media_url}")
+            lines.append(f"HTTP status: {self.smoke_report.http_status}")
+        for failure in self.failures:
+            lines.append(f"- {failure}")
+        lines.append(self.mutation_statement)
         return "\n".join(lines)
 
 
@@ -150,9 +202,60 @@ def write_tunnel_smoke_report(report: TunnelSmokeReport, path: Path) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = asdict(report)
     payload["ac6_1_status"] = "PASS" if report.launch_within_target else "FAIL"
+    payload["failure_kind"] = None
+    payload["hostname_resolution_failed"] = False
     payload["generated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
     return path
+
+
+def write_tunnel_smoke_audit_report(report: TunnelSmokeAuditReport, path: Path) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    smoke = report.smoke_report
+    failure_kind = classify_tunnel_smoke_failures(report.failures)
+    payload = {
+        "draft_id": report.draft_id,
+        "smoke_run_id": None if smoke is None else smoke.smoke_run_id,
+        "requested_provider": None if smoke is None else smoke.requested_provider,
+        "provider": None if smoke is None else smoke.provider,
+        "public_url_prefix": None if smoke is None else smoke.public_url_prefix,
+        "media_url": None if smoke is None else smoke.media_url,
+        "launch_seconds": None if smoke is None else smoke.launch_seconds,
+        "fetch_seconds": None if smoke is None else smoke.fetch_seconds,
+        "http_status": None if smoke is None else smoke.http_status,
+        "content_type": None if smoke is None else smoke.content_type,
+        "content_length": None if smoke is None else smoke.content_length,
+        "content_sha256": None if smoke is None else smoke.content_sha256,
+        "launch_within_target": None if smoke is None else smoke.launch_within_target,
+        "ac6_1_status": report.ac6_1_status,
+        "failure_kind": failure_kind,
+        "hostname_resolution_failed": failure_kind == "dns_resolution",
+        "failures": list(report.failures),
+        "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "mutation_statement": report.mutation_statement,
+    }
+    path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    return path
+
+
+def classify_tunnel_smoke_failures(failures: tuple[str, ...] | list[str]) -> str | None:
+    normalized = [str(failure).lower() for failure in failures]
+    if any(
+        phrase in failure
+        for failure in normalized
+        for phrase in (
+            "nodename nor servname",
+            "name or service not known",
+            "could not resolve",
+            "temporary failure in name resolution",
+        )
+    ):
+        return "dns_resolution"
+    if any("timed out" in failure or "timeout" in failure for failure in normalized):
+        return "timeout"
+    if any("http error 502" in failure or "http error 503" in failure or "http error 504" in failure or "http error 530" in failure for failure in normalized):
+        return "upstream_http"
+    return None
 
 
 def tunnel_lock_path_for_db(db_path: Path) -> Path:
@@ -256,7 +359,7 @@ def launch_cloudflared_tunnel(*, local_url: str, timeout_seconds: int = 30):
         if not line:
             time.sleep(0.05)
             continue
-        match = re.search(r"https://[A-Za-z0-9.-]+", line)
+        match = re.search(r"https://[A-Za-z0-9.-]+\.trycloudflare\.com", line)
         if match:
             public_url = match.group(0).rstrip("/")
             break
@@ -273,9 +376,11 @@ def launch_ngrok_tunnel(*, local_url: str, timeout_seconds: int = 30):
         raise TunnelStartError(
             "ngrok is not installed. Install it first from https://ngrok.com/downloads or switch to `cloudflared`."
         )
-    authtoken = os.environ.get("POST_RELAY_NGROK_AUTHTOKEN")
+    authtoken = os.environ.get("POST_RELAY_NGROK_AUTHTOKEN") or os.environ.get("NGROK_AUTHTOKEN")
     if not authtoken:
-        raise TunnelStartError("POST_RELAY_NGROK_AUTHTOKEN is required when POST_RELAY_TUNNEL_PROVIDER=ngrok.")
+        raise TunnelStartError(
+            "POST_RELAY_NGROK_AUTHTOKEN or NGROK_AUTHTOKEN is required when POST_RELAY_TUNNEL_PROVIDER=ngrok."
+        )
     process = subprocess.Popen(
         [binary, "http", local_url, "--authtoken", authtoken, "--log", "stdout", "--log-format", "json"],
         stdout=subprocess.PIPE,
@@ -446,24 +551,109 @@ def run_tunnel_smoke_for_draft(
     provider: Optional[str] = None,
     requested_port: Optional[int] = None,
     fetch_timeout_seconds: int = 30,
+    retry_interval_seconds: float = 1.0,
     time_func=perf_counter,
+    sleep_func=time.sleep,
     fetcher=urlopen,
+    dns_waiter=None,
 ) -> TunnelSmokeReport:
     requested_provider = provider or os.environ.get("POST_RELAY_TUNNEL_PROVIDER", TUNNEL_DEFAULT_PROVIDER)
     smoke_run_id = f"tunnel-smoke-{draft_id}-{secrets.token_hex(4)}"
     started = time_func()
     session = start_tunnel_session(db_path=db_path, provider=provider, requested_port=requested_port)
     launch_seconds = max(float(time_func() - started), 0.0)
+
+    def build_failure_report(
+        *,
+        fetch_seconds: float,
+        http_status: int = 0,
+        content_type: str = "",
+        payload: bytes = b"",
+    ) -> TunnelSmokeReport:
+        return TunnelSmokeReport(
+            smoke_run_id=smoke_run_id,
+            draft_id=draft_id,
+            requested_provider=requested_provider,
+            provider=session.provider,
+            public_url_prefix=session.public_url_prefix,
+            media_url=media_url,
+            launch_seconds=launch_seconds,
+            fetch_seconds=fetch_seconds,
+            http_status=http_status,
+            content_type=content_type,
+            content_length=len(payload),
+            content_sha256="" if not payload else sha256(payload).hexdigest(),
+            launch_within_target=launch_seconds <= 30.0,
+        )
+
     try:
         plan = plan_tunnel_staging_for_draft(connection, draft_id, db_path=db_path)
         if not plan.media_items:
             raise TunnelSessionNotFound(f"Draft {draft_id} has no staged tunnel media items.")
         media_url = plan.media_items[0].public_url
+        if session.provider == "cloudflared":
+            hostname = _extract_tunnel_hostname(session.public_url_prefix)
+            if hostname is not None:
+                waiter = dns_waiter or _wait_for_public_dns_resolution
+                waiter(
+                    hostname,
+                    timeout_seconds=min(fetch_timeout_seconds, TUNNEL_PUBLIC_DNS_PROPAGATION_TIMEOUT_SECONDS),
+                    retry_interval_seconds=retry_interval_seconds,
+                    sleep_func=sleep_func,
+                )
         fetch_started = time_func()
-        with fetcher(media_url, timeout=fetch_timeout_seconds) as response:
-            payload = response.read()
-            content_type = response.headers.get("Content-Type", "")
-            status_code = int(getattr(response, "status", 200))
+        fetch_deadline = time.time() + max(fetch_timeout_seconds, 1)
+        last_error: Optional[URLError] = None
+        while True:
+            remaining_seconds = max(fetch_deadline - time.time(), 0.0)
+            if remaining_seconds <= 0:
+                fetch_seconds = max(float(time_func() - fetch_started), 0.0)
+                raise TunnelSmokeFetchError(
+                    str(last_error) if last_error is not None else "Tunnel smoke fetch timed out.",
+                    smoke_report=build_failure_report(fetch_seconds=fetch_seconds),
+                ) from last_error
+            attempt_timeout_seconds = min(
+                float(fetch_timeout_seconds),
+                float(TUNNEL_SMOKE_FETCH_ATTEMPT_TIMEOUT_SECONDS),
+                remaining_seconds,
+            )
+            try:
+                fetch_result = _fetch_tunnel_media(
+                    media_url,
+                    timeout_seconds=attempt_timeout_seconds,
+                    fetcher=fetcher,
+                )
+                payload = fetch_result.payload
+                content_type = fetch_result.content_type
+                status_code = fetch_result.status_code
+                break
+            except HTTPError as error:
+                error_payload = error.read() if error.fp is not None else b""
+                if error.fp is not None:
+                    error.fp = BytesIO(error_payload)
+                last_error = error
+                if error.code in TUNNEL_SMOKE_RETRYABLE_HTTP_STATUS_CODES and time.time() < fetch_deadline:
+                    sleep_func(min(retry_interval_seconds, max(fetch_deadline - time.time(), 0.0)))
+                    continue
+                fetch_seconds = max(float(time_func() - fetch_started), 0.0)
+                raise TunnelSmokeFetchError(
+                    str(error),
+                    smoke_report=build_failure_report(
+                        fetch_seconds=fetch_seconds,
+                        http_status=int(error.code),
+                        content_type=error.headers.get("Content-Type", "") if error.headers is not None else "",
+                        payload=error_payload,
+                    ),
+                ) from error
+            except URLError as error:
+                last_error = error
+                if time.time() >= fetch_deadline:
+                    fetch_seconds = max(float(time_func() - fetch_started), 0.0)
+                    raise TunnelSmokeFetchError(
+                        str(last_error),
+                        smoke_report=build_failure_report(fetch_seconds=fetch_seconds),
+                    ) from last_error
+                sleep_func(min(retry_interval_seconds, max(fetch_deadline - time.time(), 0.0)))
         fetch_seconds = max(float(time_func() - fetch_started), 0.0)
         return TunnelSmokeReport(
             smoke_run_id=smoke_run_id,
@@ -477,10 +667,126 @@ def run_tunnel_smoke_for_draft(
             http_status=status_code,
             content_type=content_type,
             content_length=len(payload),
+            content_sha256=sha256(payload).hexdigest(),
             launch_within_target=launch_seconds <= 30.0,
         )
     finally:
         stop_tunnel_session(db_path=db_path)
+
+
+def _fetch_tunnel_media(url: str, *, timeout_seconds: float, fetcher=urlopen) -> TunnelFetchResult:
+    try:
+        with fetcher(url, timeout=timeout_seconds) as response:
+            return TunnelFetchResult(
+                payload=response.read(),
+                content_type=response.headers.get("Content-Type", ""),
+                status_code=int(getattr(response, "status", 200)),
+            )
+    except URLError as error:
+        curl_result = _fetch_tunnel_media_with_curl(url, timeout_seconds=timeout_seconds)
+        if curl_result is not None:
+            return curl_result
+        raise error
+
+
+def _fetch_tunnel_media_with_curl(url: str, *, timeout_seconds: float) -> Optional[TunnelFetchResult]:
+    binary = shutil.which("curl")
+    if not binary:
+        return None
+    rounded_timeout = max(int(timeout_seconds), 1)
+    with tempfile.NamedTemporaryFile(delete=False) as body_file:
+        body_path = Path(body_file.name)
+    try:
+        result = subprocess.run(
+            [
+                binary,
+                "-sS",
+                "--location",
+                "--output",
+                body_path.as_posix(),
+                "--dump-header",
+                "-",
+                "--connect-timeout",
+                str(rounded_timeout),
+                "--max-time",
+                str(rounded_timeout),
+                url,
+            ],
+            capture_output=True,
+            text=False,
+            check=False,
+        )
+        if result.returncode != 0:
+            return None
+        headers_text = result.stdout.decode("iso-8859-1", errors="replace")
+        header_blocks = [block for block in headers_text.split("\r\n\r\n") if block.strip()]
+        if not header_blocks:
+            return None
+        final_headers = header_blocks[-1].splitlines()
+        if not final_headers:
+            return None
+        status_match = re.match(r"HTTP/\S+\s+(\d+)", final_headers[0].strip())
+        if status_match is None:
+            return None
+        content_type = ""
+        for line in final_headers[1:]:
+            if ":" not in line:
+                continue
+            key, value = line.split(":", 1)
+            if key.strip().lower() == "content-type":
+                content_type = value.strip()
+                break
+        return TunnelFetchResult(
+            payload=body_path.read_bytes(),
+            content_type=content_type,
+            status_code=int(status_match.group(1)),
+        )
+    finally:
+        with suppress(OSError):
+            body_path.unlink()
+
+
+def _extract_tunnel_hostname(public_url_prefix: str) -> Optional[str]:
+    match = re.match(r"https://([^/]+)$", public_url_prefix.strip())
+    if match is None:
+        return None
+    return match.group(1).strip().lower() or None
+
+
+def _wait_for_public_dns_resolution(
+    hostname: str,
+    *,
+    timeout_seconds: float,
+    retry_interval_seconds: float,
+    sleep_func=time.sleep,
+) -> bool:
+    if not hostname.endswith(".trycloudflare.com"):
+        return True
+    deadline = time.time() + max(timeout_seconds, 0.0)
+    while True:
+        if _public_dns_has_a_record(hostname):
+            return True
+        remaining_seconds = max(deadline - time.time(), 0.0)
+        if remaining_seconds <= 0:
+            return False
+        sleep_func(min(retry_interval_seconds, remaining_seconds))
+
+
+def _public_dns_has_a_record(hostname: str) -> bool:
+    for url in (
+        f"https://dns.google/resolve?name={hostname}&type=A",
+        f"https://cloudflare-dns.com/dns-query?name={hostname}&type=A",
+    ):
+        try:
+            with urlopen(url, timeout=2.0) as response:
+                payload = json.loads(response.read().decode("utf-8"))
+        except Exception:
+            continue
+        status = int(payload.get("Status", 1))
+        answers = payload.get("Answer") or []
+        if status == 0 and any(int(answer.get("type", 0)) == 1 for answer in answers if isinstance(answer, dict)):
+            return True
+    return False
 
 
 def generate_tunnel_signature(secret: str, *, photo_id: int, expiry_timestamp: int) -> str:

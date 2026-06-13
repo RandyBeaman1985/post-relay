@@ -333,3 +333,43 @@ autonomous:
     assert "Autonomous digest (7d)" in digest_result.output
     assert disable_result.exit_code == 0
     assert "Autonomous mode disabled." in disable_result.output
+
+
+def test_cli_auto_enable_requires_any_supported_anthropic_key_name(tmp_path: Path):
+    db_path = tmp_path / "post_relay.sqlite"
+    config_path = tmp_path / "photo_sources.yaml"
+    config_path.write_text(
+        """
+photo_sources: []
+review_artifacts:
+  root: review_artifacts
+publish_exports:
+  root: publish_exports
+""".strip(),
+        encoding="utf-8",
+    )
+    env_file = tmp_path / ".env"
+    env_file.write_text("", encoding="utf-8")
+
+    result = runner.invoke(
+        app,
+        [
+            "auto",
+            "enable",
+            "--trust-mode",
+            "draft_only",
+            "--weekly-cap",
+            "3",
+            "--db",
+            str(db_path),
+            "--env-file",
+            str(env_file),
+            "--config",
+            str(config_path),
+        ],
+    )
+
+    assert result.exit_code != 0
+    assert "POST_RELAY_ANTHROPIC_API_KEY" in result.output
+    assert "ANTHROPIC_API_KEY" in result.output
+    assert "required before enabling autonomous mode" in result.output

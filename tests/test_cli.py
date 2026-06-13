@@ -1,5 +1,10 @@
+from datetime import datetime, timedelta, timezone
+import hashlib
+import json
+import os
 from pathlib import Path
 import subprocess
+import sys
 
 from PIL import Image
 import pytest
@@ -7,6 +12,7 @@ from typer.testing import CliRunner
 
 from post_relay.cli import app
 from post_relay.db import connect_db, initialize_db
+from post_relay.hosted_monitoring import CloudWatchHealthDiscoveryReport, CloudWatchHealthExportReport
 from post_relay.repository import create_r2_staged_object_record, list_candidate_group_photo_paths
 
 
@@ -34,6 +40,342 @@ def test_cli_hosted_print_config_renders_runtime_summary(tmp_path: Path):
     assert "Queue mode: redis_queue" in result.output
     assert "Redis URL: redis://localhost:6379/5" in result.output
     assert "Master key: [configured]" in result.output
+
+
+def test_python_module_cli_invocation_executes_commands(tmp_path: Path):
+    artifact_root = tmp_path / "artifacts"
+    artifact_root.mkdir()
+    env = os.environ.copy()
+    existing_pythonpath = env.get("PYTHONPATH", "")
+    src_path = str(Path(__file__).resolve().parents[1] / "src")
+    env["PYTHONPATH"] = src_path if not existing_pythonpath else f"{src_path}{os.pathsep}{existing_pythonpath}"
+
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "post_relay.cli",
+            "acceptance",
+            "evidence-status",
+            "--artifact-root",
+            artifact_root.as_posix(),
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+
+    assert result.returncode == 0
+    assert "Acceptance evidence status" in result.stdout
+    assert "Passing checks: 0/10" in result.stdout
+
+
+def test_cli_hosted_export_cloudwatch_health_writes_importable_json(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    captured: dict[str, object] = {}
+
+    def fake_build_cloudwatch_health_export(**kwargs):
+        captured["kwargs"] = kwargs
+        return CloudWatchHealthExportReport(
+            namespace="AWS/EC2",
+            metric_name="StatusCheckFailed",
+            statistic="Maximum",
+            period_seconds=300,
+            region_name="us-east-1",
+            dimensions=({"Name": "InstanceId", "Value": "i-123"},),
+            window_days=30,
+            fail_when_above=0.0,
+            datapoint_count=1,
+            ok_count=1,
+            fail_count=0,
+            first_checked_at="2026-05-01T00:00:00+00:00",
+            last_checked_at="2026-05-01T00:00:00+00:00",
+            observations=(
+                {
+                    "status": "ok",
+                    "detail": "CloudWatch AWS/EC2/StatusCheckFailed",
+                    "latency_ms": 0,
+                    "checked_at": "2026-05-01T00:00:00+00:00",
+                },
+            ),
+        )
+
+    monkeypatch.setattr("post_relay.cli.build_cloudwatch_health_export", fake_build_cloudwatch_health_export)
+
+    output_path = tmp_path / "monitor-export.json"
+    result = runner.invoke(
+        app,
+        [
+            "hosted",
+            "export-cloudwatch-health",
+            "--namespace",
+            "AWS/EC2",
+            "--metric-name",
+            "StatusCheckFailed",
+            "--dimension",
+            "InstanceId=i-123",
+            "--region",
+            "us-east-1",
+            "--output-file",
+            str(output_path),
+        ],
+    )
+
+    assert result.exit_code == 0
+    assert "Hosted CloudWatch Health Export" in result.output
+    assert "CloudWatch health observations JSON written to" in result.output
+    assert output_path.exists()
+    assert captured["kwargs"]["dimensions"] == [{"Name": "InstanceId", "Value": "i-123"}]
+
+
+def test_cli_hosted_discover_cloudwatch_health_writes_report(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    class FakeCandidate:
+        region_name = "us-east-1"
+        namespace = "AWS/EC2"
+        metric_name = "StatusCheckFailed"
+        statistic = "Maximum"
+        period_seconds = 300
+        fail_when_above = 0.0
+        dimensions = ({"Name": "InstanceId", "Value": "i-123"},)
+        instance_id = "i-123"
+        instance_state = "running"
+        instance_name = "post-relay-api"
+        key_name = None
+        launch_time = "2026-05-01T00:00:00+00:00"
+        private_ip_address = "10.0.1.10"
+        public_ip_address = "54.1.2.3"
+        private_dns_name = "ip-10-0-1-10.ec2.internal"
+        public_dns_name = "ec2-54-1-2-3.compute.amazonaws.com"
+        vpc_id = "vpc-123"
+        subnet_id = "subnet-123"
+        security_group_names = ("post-relay-sg",)
+        ownership_conflict_detected = False
+        ownership_conflict_reason = None
+        matched_keyword = "relay"
+        datapoint_count = 288
+        ok_count = 288
+        fail_count = 0
+        first_checked_at = "2026-05-01T00:00:00+00:00"
+        last_checked_at = "2026-05-30T00:00:00+00:00"
+        suggested_command = ".venv/bin/post-relay hosted cloudwatch-slo-audit --dimension InstanceId=i-123"
+
+    monkeypatch.setattr(
+        "post_relay.cli.discover_cloudwatch_health_candidates",
+        lambda **kwargs: CloudWatchHealthDiscoveryReport(
+            region_names=("us-east-1",),
+            namespace="AWS/EC2",
+            metric_name="StatusCheckFailed",
+            statistic="Maximum",
+            period_seconds=300,
+            window_days=30,
+            fail_when_above=0.0,
+            keyword="relay",
+            candidate_count=1,
+            named_resource_matches={"cloudformation": ("post-relay-prod",), "load_balancers": (), "target_groups": (), "ecr": (), "logs": (), "ssm": (), "secretsmanager": (), "acm": (), "ecs": (), "lambda": (), "apigateway": (), "apigatewayv2": (), "rds": (), "autoscaling": (), "kms": ()},
+            candidates=(FakeCandidate(),),
+        ),
+    )
+
+    json_out = tmp_path / "cloudwatch-discovery.json"
+    result = runner.invoke(
+        app,
+        [
+            "hosted",
+            "discover-cloudwatch-health",
+            "--region",
+            "us-east-1",
+            "--keyword",
+            "relay",
+            "--json-out",
+            str(json_out),
+        ],
+    )
+
+    assert result.exit_code == 0
+    assert "Hosted CloudWatch Health Discovery" in result.output
+    assert "cloudformation: post-relay-prod" in result.output
+    assert "post-relay-api (i-123)" in result.output
+    assert "CloudWatch health discovery JSON written to" in result.output
+    assert json_out.exists()
+
+
+def test_cli_hosted_discover_cloudwatch_health_all_enabled_regions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    captured: dict[str, object] = {}
+
+    class FakeCandidate:
+        region_name = "us-east-1"
+        namespace = "AWS/EC2"
+        metric_name = "StatusCheckFailed"
+        statistic = "Maximum"
+        period_seconds = 300
+        fail_when_above = 0.0
+        dimensions = ({"Name": "InstanceId", "Value": "i-123"},)
+        instance_id = "i-123"
+        instance_state = "running"
+        instance_name = "post-relay-api"
+        key_name = None
+        launch_time = "2026-05-01T00:00:00+00:00"
+        private_ip_address = "10.0.1.10"
+        public_ip_address = "54.1.2.3"
+        private_dns_name = "ip-10-0-1-10.ec2.internal"
+        public_dns_name = "ec2-54-1-2-3.compute.amazonaws.com"
+        vpc_id = "vpc-123"
+        subnet_id = "subnet-123"
+        security_group_names = ("post-relay-sg",)
+        ownership_conflict_detected = False
+        ownership_conflict_reason = None
+        matched_keyword = None
+        datapoint_count = 288
+        ok_count = 288
+        fail_count = 0
+        first_checked_at = "2026-05-01T00:00:00+00:00"
+        last_checked_at = "2026-05-30T00:00:00+00:00"
+        suggested_command = ".venv/bin/post-relay hosted cloudwatch-slo-audit --dimension InstanceId=i-123"
+
+    monkeypatch.setattr("post_relay.cli.discover_enabled_aws_regions", lambda: ("us-east-1", "eu-west-1"))
+
+    def fake_discover(**kwargs):
+        captured["region_names"] = kwargs["region_names"]
+        return CloudWatchHealthDiscoveryReport(
+            region_names=("us-east-1", "eu-west-1"),
+            namespace="AWS/EC2",
+            metric_name="StatusCheckFailed",
+            statistic="Maximum",
+            period_seconds=300,
+            window_days=30,
+            fail_when_above=0.0,
+            keyword=None,
+            candidate_count=1,
+            named_resource_matches={"cloudformation": (), "load_balancers": (), "target_groups": (), "ecr": (), "logs": (), "ssm": (), "secretsmanager": (), "acm": (), "ecs": (), "lambda": (), "apigateway": (), "apigatewayv2": (), "rds": (), "autoscaling": (), "kms": ()},
+            candidates=(FakeCandidate(),),
+        )
+
+    monkeypatch.setattr("post_relay.cli.discover_cloudwatch_health_candidates", fake_discover)
+
+    result = runner.invoke(
+        app,
+        [
+            "hosted",
+            "discover-cloudwatch-health",
+            "--all-enabled-regions",
+        ],
+    )
+
+    assert result.exit_code == 0
+    assert captured["region_names"] == ["us-east-1", "eu-west-1"]
+
+
+def test_cli_hosted_monitor_source_template_writes_file(tmp_path: Path):
+    discovery_path = tmp_path / "cloudwatch-discovery.json"
+    discovery_path.write_text(
+        json.dumps(
+            {
+                "candidates": [
+                    {
+                        "region_name": "us-east-1",
+                        "instance_id": "i-123",
+                        "instance_name": "post-relay-api",
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    output_path = tmp_path / "hosted-monitor-source.json"
+
+    result = runner.invoke(
+        app,
+        [
+            "hosted",
+            "monitor-source-template",
+            "--discovery-file",
+            str(discovery_path),
+            "--output",
+            str(output_path),
+        ],
+    )
+
+    payload = json.loads(output_path.read_text(encoding="utf-8"))
+    assert result.exit_code == 0
+    assert "Hosted monitor source template written to" in result.output
+    assert payload["candidate_summaries"][0]["instance_id"] == "i-123"
+    assert payload["service_name"] == ""
+
+
+def test_cli_hosted_cloudwatch_slo_audit_runs_end_to_end(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    def fake_build_cloudwatch_health_export(**kwargs):
+        return CloudWatchHealthExportReport(
+            namespace="AWS/EC2",
+            metric_name="StatusCheckFailed",
+            statistic="Maximum",
+            period_seconds=300,
+            region_name="us-east-1",
+            dimensions=({"Name": "InstanceId", "Value": "i-123"},),
+            window_days=30,
+            fail_when_above=0.0,
+            datapoint_count=1,
+            ok_count=1,
+            fail_count=0,
+            first_checked_at="2026-05-01T00:00:00+00:00",
+            last_checked_at="2026-05-01T00:00:00+00:00",
+            observations=(
+                {
+                    "status": "ok",
+                    "detail": "CloudWatch AWS/EC2/StatusCheckFailed",
+                    "latency_ms": 0,
+                    "checked_at": "2026-05-01T00:00:00+00:00",
+                },
+            ),
+        )
+
+    class FakeSloReport:
+        ac11_5_status = "PASS"
+        window_days = 30
+        target_availability = 0.995
+        observed_availability = 1.0
+        total_checks = 1
+        failed_checks = 0
+        coverage_span_days = 29.0
+        latest_import = {"source_path": "/tmp/monitor-export.json", "imported_count": 1}
+        failures = ()
+
+        def to_payload(self):
+            return {"ac11_5_status": "PASS"}
+
+    monkeypatch.setattr("post_relay.cli.build_cloudwatch_health_export", fake_build_cloudwatch_health_export)
+    monkeypatch.setattr("post_relay.cli.build_hosted_slo_audit_report", lambda db_path, window_days: FakeSloReport())
+
+    output_path = tmp_path / "monitor-export.json"
+    db_path = tmp_path / "hosted.sqlite"
+    json_out = tmp_path / "hosted-uptime-summary.json"
+    result = runner.invoke(
+        app,
+        [
+            "hosted",
+            "cloudwatch-slo-audit",
+            "--namespace",
+            "AWS/EC2",
+            "--metric-name",
+            "StatusCheckFailed",
+            "--dimension",
+            "InstanceId=i-123",
+            "--region",
+            "us-east-1",
+            "--output-file",
+            str(output_path),
+            "--db",
+            str(db_path),
+            "--json-out",
+            str(json_out),
+        ],
+    )
+
+    assert result.exit_code == 0
+    assert "Hosted CloudWatch Health Export" in result.output
+    assert "Imported 1 hosted health observations into" in result.output
+    assert "Hosted SLO audit JSON written to" in result.output
+    assert output_path.exists()
+    assert json_out.exists()
 
 
 def test_cli_hosted_serve_loads_settings_and_applies_overrides(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -99,6 +441,285 @@ def test_cli_hosted_doctor_renders_readiness_summary(tmp_path: Path, monkeypatch
     assert "queue_ready: True" in result.output
 
 
+def test_cli_hosted_meta_kms_audit_writes_fail_artifact(tmp_path: Path):
+    env_file = tmp_path / ".env"
+    artifact_path = tmp_path / "hosted-kms-audit.json"
+    env_file.write_text(
+        "\n".join(
+            [
+                "POST_RELAY_HOSTED_MASTER_KEY=test-master-key",
+                f"POST_RELAY_HOSTED_DB={(tmp_path / 'hosted.sqlite').as_posix()}",
+            ]
+        )
+    )
+
+    result = runner.invoke(
+        app,
+        ["hosted", "meta-kms-audit", "--env-file", str(env_file), "--json-out", str(artifact_path)],
+    )
+
+    assert result.exit_code == 2
+    assert "Hosted Meta KMS Audit" in result.output
+    assert "ac11_2_status: FAIL" in result.output
+    assert "Hosted Meta KMS audit JSON written to" in result.output
+    assert "\"ac11_2_status\": \"FAIL\"" in artifact_path.read_text(encoding="utf-8")
+
+
+def test_cli_hosted_meta_kms_audit_writes_fail_artifact_when_runtime_config_missing(tmp_path: Path):
+    artifact_path = tmp_path / "hosted-kms-audit.json"
+
+    result = runner.invoke(
+        app,
+        ["hosted", "meta-kms-audit", "--env-file", str(tmp_path / ".env"), "--json-out", str(artifact_path)],
+    )
+
+    assert result.exit_code == 2
+    assert "Hosted Meta KMS Audit" in result.output
+    assert "runtime configuration" in artifact_path.read_text(encoding="utf-8")
+
+
+def test_cli_hosted_slo_audit_writes_fail_artifact(tmp_path: Path):
+    artifact_path = tmp_path / "hosted-uptime-summary.json"
+
+    result = runner.invoke(
+        app,
+        ["hosted", "slo-audit", "--db", str(tmp_path / "hosted.sqlite"), "--json-out", str(artifact_path)],
+    )
+
+    assert result.exit_code == 2
+    assert "Hosted SLO Audit" in result.output
+    assert "ac11_5_status: FAIL" in result.output
+    assert "Hosted SLO audit JSON written to" in result.output
+    assert "\"ac11_5_status\": \"FAIL\"" in artifact_path.read_text(encoding="utf-8")
+
+
+def test_cli_hosted_import_health_observations_enables_slo_audit_pass(tmp_path: Path):
+    import_path = tmp_path / "health.json"
+    artifact_path = tmp_path / "hosted-uptime-summary.json"
+    now = datetime.now(timezone.utc)
+    import_path.write_text(
+        json.dumps(
+            [
+                {
+                    "status": "ok",
+                    "detail": "Imported monitor sample 1",
+                    "latency_ms": 120,
+                    "checked_at": (now - timedelta(days=29)).isoformat(timespec="seconds"),
+                },
+                {
+                    "status": "ok",
+                    "detail": "Imported monitor sample 2",
+                    "latency_ms": 140,
+                    "checked_at": (now - timedelta(days=14)).isoformat(timespec="seconds"),
+                },
+                {
+                    "status": "ok",
+                    "detail": "Imported monitor sample 3",
+                    "latency_ms": 110,
+                    "checked_at": now.isoformat(timespec="seconds"),
+                },
+            ],
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    import_result = runner.invoke(
+        app,
+        [
+            "hosted",
+            "import-health-observations",
+            "--input-file",
+            str(import_path),
+            "--db",
+            str(tmp_path / "hosted.sqlite"),
+        ],
+    )
+    slo_result = runner.invoke(
+        app,
+        [
+            "hosted",
+            "slo-audit",
+            "--db",
+            str(tmp_path / "hosted.sqlite"),
+            "--json-out",
+            str(artifact_path),
+        ],
+    )
+
+    assert import_result.exit_code == 0
+    assert "Imported 3 hosted health observations" in import_result.output
+    assert slo_result.exit_code == 0
+    assert "ac11_5_status: PASS" in slo_result.output
+    artifact = json.loads(artifact_path.read_text(encoding="utf-8"))
+    assert artifact["ac11_5_status"] == "PASS"
+    assert artifact["latest_import"] == {
+        "source_path": import_path.resolve().as_posix(),
+        "source_sha256": hashlib.sha256(import_path.read_bytes()).hexdigest(),
+        "imported_count": 3,
+        "first_checked_at": (now - timedelta(days=29)).isoformat(timespec="seconds"),
+        "last_checked_at": now.isoformat(timespec="seconds"),
+        "imported_at": artifact["latest_import"]["imported_at"],
+    }
+
+
+def test_cli_hosted_import_health_observations_still_fails_slo_audit_with_short_span(tmp_path: Path):
+    import_path = tmp_path / "health.json"
+    artifact_path = tmp_path / "hosted-uptime-summary.json"
+    now = datetime.now(timezone.utc)
+    import_path.write_text(
+        json.dumps(
+            [
+                {
+                    "status": "ok",
+                    "detail": "Imported monitor sample 1",
+                    "latency_ms": 120,
+                    "checked_at": (now - timedelta(days=1)).isoformat(timespec="seconds"),
+                },
+                {
+                    "status": "ok",
+                    "detail": "Imported monitor sample 2",
+                    "latency_ms": 140,
+                    "checked_at": (now - timedelta(days=5)).isoformat(timespec="seconds"),
+                },
+                {
+                    "status": "ok",
+                    "detail": "Imported monitor sample 3",
+                    "latency_ms": 110,
+                    "checked_at": (now - timedelta(days=10)).isoformat(timespec="seconds"),
+                },
+            ],
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    import_result = runner.invoke(
+        app,
+        [
+            "hosted",
+            "import-health-observations",
+            "--input-file",
+            str(import_path),
+            "--db",
+            str(tmp_path / "hosted.sqlite"),
+        ],
+    )
+    slo_result = runner.invoke(
+        app,
+        [
+            "hosted",
+            "slo-audit",
+            "--db",
+            str(tmp_path / "hosted.sqlite"),
+            "--json-out",
+            str(artifact_path),
+        ],
+    )
+
+    assert import_result.exit_code == 0
+    assert slo_result.exit_code == 2
+    assert "coverage_span_days" in slo_result.output
+    artifact = json.loads(artifact_path.read_text(encoding="utf-8"))
+    assert artifact["ac11_5_status"] == "FAIL"
+    assert artifact["latest_import"]["source_path"] == import_path.resolve().as_posix()
+
+
+def test_cli_hosted_import_health_observations_rejects_invalid_status(tmp_path: Path):
+    import_path = tmp_path / "health.jsonl"
+    import_path.write_text('{"status":"warn","detail":"bad","latency_ms":10}\n', encoding="utf-8")
+
+    result = runner.invoke(
+        app,
+        [
+            "hosted",
+            "import-health-observations",
+            "--input-file",
+            str(import_path),
+            "--db",
+            str(tmp_path / "hosted.sqlite"),
+        ],
+    )
+
+    assert result.exit_code != 0
+    assert "invalid status 'warn'" in result.output
+
+
+def test_cli_acceptance_prepare_external_evidence_writes_templates(tmp_path: Path):
+    env_file = tmp_path / ".env"
+    artifact_root = tmp_path / "artifacts"
+    env_file.write_text(
+        "\n".join(
+            [
+                "POST_RELAY_HOSTED_MASTER_KEY=test-master-key",
+                f"POST_RELAY_HOSTED_DB={(tmp_path / 'hosted.sqlite').as_posix()}",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    result = runner.invoke(
+        app,
+        [
+            "acceptance",
+            "prepare-external-evidence",
+            "--project-root",
+            str(tmp_path),
+            "--artifact-root",
+            str(artifact_root),
+            "--env-file",
+            str(env_file),
+        ],
+    )
+
+    assert result.exit_code == 0
+    assert "Prepared external evidence templates" in result.output
+    assert (artifact_root / "tenant-pen-test-template.md").is_file()
+    assert (artifact_root / "lightroom-attestation-macos.json").is_file()
+    assert (artifact_root / "lightroom-attestation-windows.json").is_file()
+    assert (artifact_root / "hosted-monitor-source.json").is_file()
+    monitor_template = json.loads((artifact_root / "monitor-export.template.json").read_text(encoding="utf-8"))
+    assert monitor_template[0]["latency_ms"] == "<integer-ms>"
+
+
+def test_cli_hosted_tenant_isolation_audit_writes_fail_artifact_when_runtime_config_missing(tmp_path: Path):
+    artifact_path = tmp_path / "hosted-pen-test.json"
+
+    result = runner.invoke(
+        app,
+        ["hosted", "tenant-isolation-audit", "--env-file", str(tmp_path / ".env"), "--json-out", str(artifact_path)],
+    )
+
+    assert result.exit_code == 2
+    assert "Hosted Tenant Isolation Audit" in result.output
+    assert "Hosted tenant isolation audit JSON written to" in result.output
+    assert "\"ac11_3_status\": \"FAIL\"" in artifact_path.read_text(encoding="utf-8")
+
+
+def test_cli_hosted_tenant_attestation_template_writes_file(tmp_path: Path):
+    env_file = tmp_path / ".env"
+    output = tmp_path / "tenant-template.md"
+    env_file.write_text(
+        "\n".join(
+            [
+                "POST_RELAY_HOSTED_MASTER_KEY=test-master-key",
+                f"POST_RELAY_HOSTED_DB={(tmp_path / 'hosted.sqlite').as_posix()}",
+            ]
+        )
+    )
+
+    result = runner.invoke(
+        app,
+        ["hosted", "tenant-attestation-template", "--env-file", str(env_file), "--output", str(output)],
+    )
+
+    assert result.exit_code == 0
+    assert "Hosted tenant attestation template written to" in result.output
+    text = output.read_text(encoding="utf-8")
+    assert "# Hosted Tenant Isolation External Attestation" in text
+    assert "Assessment date:" in text
+
+
 def test_cli_hosted_worker_once_runs_and_prints_result(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     env_file = tmp_path / ".env"
     env_file.write_text(
@@ -123,6 +744,42 @@ def test_cli_hosted_worker_once_runs_and_prints_result(tmp_path: Path, monkeypat
     assert "Hosted Worker Result" in result.output
     assert "processed_attempt_id: attempt-123" in result.output
     assert "status: published" in result.output
+
+
+def test_cli_lightroom_runtime_attestation_template_writes_json(tmp_path: Path):
+    output = tmp_path / "lightroom-attestation-macos.json"
+
+    from unittest.mock import patch
+
+    with patch(
+        "post_relay.lightroom_plugin.detect_lightroom_application",
+        return_value=("/Applications/Adobe Lightroom.app", "9.1"),
+    ):
+        result = runner.invoke(
+            app,
+            [
+                "lightroom",
+                "runtime-attestation-template",
+                "--platform",
+                "macos",
+                "--modules-dir",
+                str(tmp_path / "Modules"),
+                "--output",
+                str(output),
+            ],
+        )
+
+    assert result.exit_code == 0
+    assert "Lightroom runtime attestation template written to" in result.output
+    payload = json.loads(output.read_text(encoding="utf-8"))
+    assert payload["platform"] == "macos"
+    assert payload["lightroom_app_path"] == "/Applications/Adobe Lightroom.app"
+    assert payload["lightroom_version"] == "9.1"
+    assert payload["publish_service_visible"] is False
+    assert payload["publish_five_photos_ok"] is False
+    assert payload["attested_by"] == ""
+    assert payload["tested_photo_count"] == 0
+    assert payload["evidence_reference"] == ""
 
 
 def test_cli_hosted_worker_loop_runs_and_prints_summary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):

@@ -1,0 +1,53 @@
+{
+  "generated_at": "2026-05-29T16:45:27.284715+00:00",
+  "db_path": "data/post_relay_hosted.sqlite",
+  "local_checks": {
+    "cross_tenant_draft_read_denied": true,
+    "cross_tenant_publish_attempts_denied": true,
+    "first_tenant_worker_run_visible": true,
+    "second_tenant_worker_runs_empty": true,
+    "second_tenant_worker_status_empty": true,
+    "first_tenant_rotation_visible": true,
+    "second_tenant_rotation_hidden": true
+  },
+  "local_checks_passed": true,
+  "external_attestation_present": false,
+  "external_attestation_sha256": "2f1ef17a5b3e2545c4d7a7e8f4d7d74c510daeb622e852f757f40a87f6b7c954",
+  "external_attestation_fields": {},
+  "external_attestation_evidence_sha256": null,
+  "failure_kinds": [
+    "incomplete_external_attestation"
+  ],
+  "missing_external_attestation": false,
+  "incomplete_external_attestation": true,
+  "external_attestation_failures": [
+    "External pen-test attestation section is blank: - Assessor / firm:",
+    "External pen-test attestation section is blank: - Assessment date:",
+    "External pen-test attestation section is blank: - Scope:",
+    "External pen-test attestation section is blank: - Environment / deployment tested:",
+    "External pen-test attestation section is blank: - Authentication model verified:",
+    "External pen-test attestation section is blank: - Cross-tenant draft/media access attempts performed:",
+    "External pen-test attestation section is blank: - Cross-tenant publish history / worker visibility attempts performed:",
+    "External pen-test attestation section is blank: - Key rotation / token isolation checks performed:",
+    "External pen-test attestation section is blank: - Findings summary:",
+    "External pen-test attestation section is blank: - Residual risks / notes:",
+    "External pen-test attestation section is missing: - Evidence reference:",
+    "External pen-test attestation still contains the generated template instructions."
+  ],
+  "failures": [
+    "External pen-test attestation is incomplete.",
+    "External pen-test attestation section is blank: - Assessor / firm:",
+    "External pen-test attestation section is blank: - Assessment date:",
+    "External pen-test attestation section is blank: - Scope:",
+    "External pen-test attestation section is blank: - Environment / deployment tested:",
+    "External pen-test attestation section is blank: - Authentication model verified:",
+    "External pen-test attestation section is blank: - Cross-tenant draft/media access attempts performed:",
+    "External pen-test attestation section is blank: - Cross-tenant publish history / worker visibility attempts performed:",
+    "External pen-test attestation section is blank: - Key rotation / token isolation checks performed:",
+    "External pen-test attestation section is blank: - Findings summary:",
+    "External pen-test attestation section is blank: - Residual risks / notes:",
+    "External pen-test attestation section is missing: - Evidence reference:",
+    "External pen-test attestation still contains the generated template instructions."
+  ],
+  "ac11_3_status": "FAIL"
+}

@@ -118,6 +118,29 @@ class VisionBenchmarkReport:
 
 
 @dataclass(frozen=True)
+class VisionBenchmarkAuditReport:
+    model_id: str
+    benchmark_report: Optional[VisionBenchmarkReport]
+    failures: list[str]
+    mutation_statement: str = (
+        "Benchmark only mutates local vision indexing tables. "
+        "No posts, approvals, schedules, Discord, R2, or Meta state were changed."
+    )
+
+    @property
+    def ac5_2_status(self) -> str:
+        if self.benchmark_report is None:
+            return "FAIL"
+        return (
+            "PASS"
+            if self.benchmark_report.meets_prd_target is True
+            else "FAIL"
+            if self.benchmark_report.meets_prd_target is False
+            else "NOT_EVALUABLE"
+        )
+
+
+@dataclass(frozen=True)
 class NearDuplicatePair:
     photo_a: int
     photo_b: int
@@ -568,6 +591,84 @@ def write_vision_benchmark_report(report: VisionBenchmarkReport, path: Path) -> 
     }
     path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
     return path
+
+
+def render_vision_benchmark_audit_report(report: VisionBenchmarkAuditReport) -> str:
+    lines = [
+        "Vision benchmark audit",
+        f"Model: {report.model_id}",
+        f"PRD AC5.2 target: {report.ac5_2_status}",
+    ]
+    if report.benchmark_report is not None:
+        lines.append(f"Benchmark run: {report.benchmark_report.benchmark_run_id}")
+        lines.append(
+            f"Benchmarked photos: {report.benchmark_report.benchmarked_photo_count} of "
+            f"{report.benchmark_report.available_photo_count} available"
+        )
+    for failure in report.failures:
+        lines.append(f"- {failure}")
+    lines.append(report.mutation_statement)
+    return "\n".join(lines)
+
+
+def write_vision_benchmark_audit_report(report: VisionBenchmarkAuditReport, path: Path) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "model_id": report.model_id,
+        "benchmark_run_id": None if report.benchmark_report is None else report.benchmark_report.benchmark_run_id,
+        "requested_device": None if report.benchmark_report is None else report.benchmark_report.requested_device,
+        "effective_device": None if report.benchmark_report is None else report.benchmark_report.effective_device,
+        "requested_sample_size": None if report.benchmark_report is None else report.benchmark_report.requested_sample_size,
+        "available_photo_count": None if report.benchmark_report is None else report.benchmark_report.available_photo_count,
+        "benchmarked_photo_count": None if report.benchmark_report is None else report.benchmark_report.benchmarked_photo_count,
+        "processed_count": None if report.benchmark_report is None else report.benchmark_report.processed_count,
+        "skipped_count": None if report.benchmark_report is None else report.benchmark_report.skipped_count,
+        "missing_count": None if report.benchmark_report is None else report.benchmark_report.missing_count,
+        "total_seconds": None if report.benchmark_report is None else report.benchmark_report.total_seconds,
+        "photos_per_second": None if report.benchmark_report is None else report.benchmark_report.photos_per_second,
+        "target_photo_count": None if report.benchmark_report is None else report.benchmark_report.target_photo_count,
+        "target_max_seconds": None if report.benchmark_report is None else report.benchmark_report.target_max_seconds,
+        "meets_prd_target": None if report.benchmark_report is None else report.benchmark_report.meets_prd_target,
+        "warnings": [] if report.benchmark_report is None else report.benchmark_report.warnings,
+        "ac5_2_status": report.ac5_2_status,
+        "failures": list(report.failures),
+        "mutation_statement": report.mutation_statement,
+    }
+    path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    return path
+
+
+def benchmark_vision_index_audit(
+    connection,
+    *,
+    model_id: str = "basic_local_v1",
+    cache_dir: Optional[Path] = None,
+    device: str = "auto",
+    sample_size: int = 1000,
+    target_photo_count: int = 1000,
+    target_max_seconds: float = 300.0,
+    near_dup_threshold: float = 0.92,
+    force: bool = True,
+    indexer=index_vision_features,
+    time_func=perf_counter,
+) -> VisionBenchmarkAuditReport:
+    try:
+        benchmark_report = benchmark_vision_index(
+            connection,
+            model_id=model_id,
+            cache_dir=cache_dir,
+            device=device,
+            sample_size=sample_size,
+            target_photo_count=target_photo_count,
+            target_max_seconds=target_max_seconds,
+            near_dup_threshold=near_dup_threshold,
+            force=force,
+            indexer=indexer,
+            time_func=time_func,
+        )
+        return VisionBenchmarkAuditReport(model_id=model_id, benchmark_report=benchmark_report, failures=[])
+    except ValueError as error:
+        return VisionBenchmarkAuditReport(model_id=model_id, benchmark_report=None, failures=[str(error)])
 
 
 def _resolve_benchmark_effective_device(*, model_id: str, requested_device: str) -> str:

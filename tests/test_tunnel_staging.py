@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 from hashlib import sha256
+from io import BytesIO
 from pathlib import Path
 import json
+from urllib.error import HTTPError, URLError
 
 from fastapi.testclient import TestClient
 import pytest
@@ -20,8 +22,13 @@ from post_relay.repository import get_draft, list_candidate_groups
 from post_relay.scheduling import approve_draft_for_publishing, request_publish_approval, schedule_draft
 from post_relay.state import DraftState
 from post_relay.tunnel_staging import (
+    TunnelFetchResult,
     TunnelStartError,
+    TunnelSmokeFetchError,
     TunnelSmokeReport,
+    _extract_tunnel_hostname,
+    _fetch_tunnel_media,
+    _wait_for_public_dns_resolution,
     create_tunnel_media_app,
     execute_due_scheduled_publish_from_tunnel,
     launch_cloudflared_tunnel,
@@ -152,6 +159,43 @@ def test_launch_cloudflared_tunnel_parses_public_url(monkeypatch: pytest.MonkeyP
     assert public_url == "https://abc.trycloudflare.com"
 
 
+def test_launch_cloudflared_tunnel_ignores_docs_urls_before_trycloudflare(monkeypatch: pytest.MonkeyPatch):
+    class FakeStdout:
+        def readline(self):
+            lines = [
+                "2026-05-28T00:00:00Z INF Terms of use https://www.cloudflare.com/website-terms/\n",
+                "2026-05-28T00:00:01Z INF Follow docs https://developers.cloudflare.com/cloudflare-one/connections/connect-apps\n",
+                "2026-05-28T00:00:02Z INF |  https://real-name.trycloudflare.com                                  |\n",
+                "",
+            ]
+            if not hasattr(self, "_index"):
+                self._index = 0
+            line = lines[self._index]
+            self._index += 1
+            return line
+
+    class FakeProcess:
+        pid = 5678
+        stdout = FakeStdout()
+
+        def poll(self):
+            return None
+
+        def terminate(self):
+            return None
+
+        def kill(self):
+            return None
+
+    monkeypatch.setattr("post_relay.tunnel_staging.shutil.which", lambda _name: "/opt/homebrew/bin/cloudflared")
+    monkeypatch.setattr("post_relay.tunnel_staging.subprocess.Popen", lambda *args, **kwargs: FakeProcess())
+
+    process, public_url = launch_cloudflared_tunnel(local_url="http://127.0.0.1:8765", timeout_seconds=1)
+
+    assert process.pid == 5678
+    assert public_url == "https://real-name.trycloudflare.com"
+
+
 def test_launch_ngrok_tunnel_reads_public_url_from_agent_api(monkeypatch: pytest.MonkeyPatch):
     class FakeProcess:
         pid = 4321
@@ -175,6 +219,38 @@ def test_launch_ngrok_tunnel_reads_public_url_from_agent_api(monkeypatch: pytest
     monkeypatch.setattr("post_relay.tunnel_staging.shutil.which", lambda _name: "/opt/homebrew/bin/ngrok")
     monkeypatch.setattr("post_relay.tunnel_staging.subprocess.Popen", lambda *args, **kwargs: FakeProcess())
     monkeypatch.setenv("POST_RELAY_NGROK_AUTHTOKEN", "secret-token")
+    monkeypatch.setattr("post_relay.tunnel_staging.urlopen", lambda *args, **kwargs: FakeResponse())
+
+    process, public_url = launch_ngrok_tunnel(local_url="http://127.0.0.1:8765", timeout_seconds=1)
+
+    assert process.pid == 4321
+    assert public_url == "https://abc.ngrok.app"
+
+
+def test_launch_ngrok_tunnel_accepts_standard_ngrok_env_name(monkeypatch: pytest.MonkeyPatch):
+    class FakeProcess:
+        pid = 4321
+
+        def poll(self):
+            return None
+
+        def terminate(self):
+            return None
+
+    class FakeResponse:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def read(self):
+            return b'{"endpoints":[{"url":"https://abc.ngrok.app"}]}'
+
+    monkeypatch.setattr("post_relay.tunnel_staging.shutil.which", lambda _name: "/opt/homebrew/bin/ngrok")
+    monkeypatch.setattr("post_relay.tunnel_staging.subprocess.Popen", lambda *args, **kwargs: FakeProcess())
+    monkeypatch.delenv("POST_RELAY_NGROK_AUTHTOKEN", raising=False)
+    monkeypatch.setenv("NGROK_AUTHTOKEN", "secret-token")
     monkeypatch.setattr("post_relay.tunnel_staging.urlopen", lambda *args, **kwargs: FakeResponse())
 
     process, public_url = launch_ngrok_tunnel(local_url="http://127.0.0.1:8765", timeout_seconds=1)
@@ -342,6 +418,7 @@ def test_run_tunnel_smoke_for_draft_starts_fetches_and_stops(tmp_path: Path, mon
         draft.id,
         db_path=tmp_path / "post_relay.sqlite",
         time_func=lambda: next(timestamps),
+        dns_waiter=lambda *args, **kwargs: True,
         fetcher=lambda url, timeout=30: FakeResponse(),
     )
 
@@ -355,6 +432,499 @@ def test_run_tunnel_smoke_for_draft_starts_fetches_and_stops(tmp_path: Path, mon
     assert report.fetch_seconds == pytest.approx(0.4)
     assert report.launch_within_target is True
     assert f"Smoke run: {report.smoke_run_id}" in report.to_text()
+    assert stopped == ["stopped"]
+
+
+def test_extract_tunnel_hostname_returns_hostname_only():
+    assert _extract_tunnel_hostname("https://abc.trycloudflare.com") == "abc.trycloudflare.com"
+    assert _extract_tunnel_hostname(" https://ABC.trycloudflare.com ") == "abc.trycloudflare.com"
+    assert _extract_tunnel_hostname("https://abc.trycloudflare.com/path") is None
+    assert _extract_tunnel_hostname("not-a-url") is None
+
+
+def test_wait_for_public_dns_resolution_retries_until_success(monkeypatch: pytest.MonkeyPatch):
+    checks = {"count": 0}
+    sleep_calls: list[float] = []
+
+    def fake_has_record(hostname: str) -> bool:
+        assert hostname == "abc.trycloudflare.com"
+        checks["count"] += 1
+        return checks["count"] >= 3
+
+    wall_times = iter([100.0, 100.0, 100.4, 100.4, 100.8])
+    monkeypatch.setattr("post_relay.tunnel_staging._public_dns_has_a_record", fake_has_record)
+    monkeypatch.setattr("post_relay.tunnel_staging.time.time", lambda: next(wall_times))
+
+    resolved = _wait_for_public_dns_resolution(
+        "abc.trycloudflare.com",
+        timeout_seconds=2.0,
+        retry_interval_seconds=0.5,
+        sleep_func=lambda seconds: sleep_calls.append(seconds),
+    )
+
+    assert resolved is True
+    assert checks["count"] == 3
+    assert sleep_calls == [0.5, 0.5]
+
+
+def test_run_tunnel_smoke_for_draft_waits_for_cloudflared_dns_before_fetch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    connection, draft = _build_ready_draft(tmp_path)
+    stopped: list[str] = []
+    waiter_calls: list[tuple[str, float, float]] = []
+
+    class FakeSession:
+        provider = "cloudflared"
+        public_url_prefix = "https://abc.trycloudflare.com"
+        secret = "topsecret"
+        ttl_seconds = 600
+
+    class FakeResponse:
+        status = 200
+
+        def __init__(self):
+            self.headers = {"Content-Type": "image/jpeg"}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def read(self):
+            return b"image-bytes"
+
+    monkeypatch.setattr("post_relay.tunnel_staging.start_tunnel_session", lambda **kwargs: FakeSession())
+    monkeypatch.setattr("post_relay.tunnel_staging.stop_tunnel_session", lambda **kwargs: stopped.append("stopped"))
+    monkeypatch.setattr(
+        "post_relay.tunnel_staging.plan_tunnel_staging_for_draft",
+        lambda connection, draft_id, *, db_path: type(
+            "Plan",
+            (),
+            {
+                "media_items": [
+                    type("Item", (), {"public_url": "https://abc.trycloudflare.com/media/1/200/token.jpg"})()
+                ]
+            },
+        )(),
+    )
+    timestamps = iter([10.0, 11.2, 20.0, 20.4])
+
+    report = run_tunnel_smoke_for_draft(
+        connection,
+        draft.id,
+        db_path=tmp_path / "post_relay.sqlite",
+        fetch_timeout_seconds=30,
+        retry_interval_seconds=0.5,
+        time_func=lambda: next(timestamps),
+        dns_waiter=lambda hostname, *, timeout_seconds, retry_interval_seconds, sleep_func: waiter_calls.append(
+            (hostname, timeout_seconds, retry_interval_seconds)
+        )
+        or True,
+        fetcher=lambda url, timeout=30: FakeResponse(),
+    )
+
+    assert report.http_status == 200
+    assert waiter_calls == [("abc.trycloudflare.com", 10.0, 0.5)]
+    assert stopped == ["stopped"]
+
+
+def test_run_tunnel_smoke_for_draft_retries_url_errors_before_success(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    connection, draft = _build_ready_draft(tmp_path)
+    stopped: list[str] = []
+    sleep_calls: list[float] = []
+    fetch_attempts = {"count": 0}
+
+    class FakeSession:
+        provider = "cloudflared"
+        public_url_prefix = "https://abc.trycloudflare.com"
+        secret = "topsecret"
+        ttl_seconds = 600
+
+    class FakeResponse:
+        status = 200
+
+        def __init__(self):
+            self.headers = {"Content-Type": "image/jpeg"}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def read(self):
+            return b"image-bytes"
+
+    def flaky_fetcher(url, timeout=30):
+        fetch_attempts["count"] += 1
+        if fetch_attempts["count"] < 3:
+            raise URLError("dns not ready")
+        return FakeResponse()
+
+    monkeypatch.setattr("post_relay.tunnel_staging.start_tunnel_session", lambda **kwargs: FakeSession())
+    monkeypatch.setattr("post_relay.tunnel_staging.stop_tunnel_session", lambda **kwargs: stopped.append("stopped"))
+    monkeypatch.setattr(
+        "post_relay.tunnel_staging.plan_tunnel_staging_for_draft",
+        lambda connection, draft_id, *, db_path: type(
+            "Plan",
+            (),
+            {
+                "media_items": [
+                    type("Item", (), {"public_url": "https://abc.trycloudflare.com/media/1/200/token.jpg"})()
+                ]
+            },
+        )(),
+    )
+    timestamps = iter([10.0, 11.2, 20.0, 20.8])
+
+    report = run_tunnel_smoke_for_draft(
+        connection,
+        draft.id,
+        db_path=tmp_path / "post_relay.sqlite",
+        fetch_timeout_seconds=5,
+        retry_interval_seconds=0.5,
+        time_func=lambda: next(timestamps),
+        sleep_func=lambda seconds: sleep_calls.append(seconds),
+        dns_waiter=lambda *args, **kwargs: True,
+        fetcher=flaky_fetcher,
+    )
+
+    assert report.http_status == 200
+    assert fetch_attempts["count"] == 3
+    assert sleep_calls == [0.5, 0.5]
+    assert stopped == ["stopped"]
+
+
+def test_run_tunnel_smoke_for_draft_caps_per_attempt_timeout_within_overall_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    connection, draft = _build_ready_draft(tmp_path)
+    stopped: list[str] = []
+    attempt_timeouts: list[float] = []
+    fetch_attempts = {"count": 0}
+
+    class FakeSession:
+        provider = "cloudflared"
+        public_url_prefix = "https://abc.trycloudflare.com"
+        secret = "topsecret"
+        ttl_seconds = 600
+
+    class FakeResponse:
+        status = 200
+
+        def __init__(self):
+            self.headers = {"Content-Type": "image/jpeg"}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def read(self):
+            return b"image-bytes"
+
+    def flaky_fetcher(url, timeout=30):
+        attempt_timeouts.append(timeout)
+        fetch_attempts["count"] += 1
+        if fetch_attempts["count"] < 2:
+            raise URLError("dns not ready")
+        return FakeResponse()
+
+    monkeypatch.setattr("post_relay.tunnel_staging.start_tunnel_session", lambda **kwargs: FakeSession())
+    monkeypatch.setattr("post_relay.tunnel_staging.stop_tunnel_session", lambda **kwargs: stopped.append("stopped"))
+    monkeypatch.setattr(
+        "post_relay.tunnel_staging.plan_tunnel_staging_for_draft",
+        lambda connection, draft_id, *, db_path: type(
+            "Plan",
+            (),
+            {
+                "media_items": [
+                    type("Item", (), {"public_url": "https://abc.trycloudflare.com/media/1/200/token.jpg"})()
+                ]
+            },
+        )(),
+    )
+    wall_times = iter([100.0, 100.0, 101.0, 101.0, 102.0, 102.0])
+    monkeypatch.setattr("post_relay.tunnel_staging.time.time", lambda: next(wall_times))
+    timestamps = iter([10.0, 11.2, 20.0, 20.6])
+
+    report = run_tunnel_smoke_for_draft(
+        connection,
+        draft.id,
+        db_path=tmp_path / "post_relay.sqlite",
+        fetch_timeout_seconds=30,
+        retry_interval_seconds=0.5,
+        time_func=lambda: next(timestamps),
+        sleep_func=lambda seconds: None,
+        dns_waiter=lambda *args, **kwargs: True,
+        fetcher=flaky_fetcher,
+    )
+
+    assert report.http_status == 200
+    assert fetch_attempts["count"] == 2
+    assert attempt_timeouts == [5.0, 5.0]
+    assert stopped == ["stopped"]
+
+
+def test_fetch_tunnel_media_uses_curl_fallback_after_urlerror(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(
+        "post_relay.tunnel_staging._fetch_tunnel_media_with_curl",
+        lambda url, timeout_seconds: TunnelFetchResult(
+            payload=b"cf-body",
+            content_type="text/plain; charset=utf-8",
+            status_code=530,
+        ),
+    )
+
+    result = _fetch_tunnel_media(
+        "https://abc.trycloudflare.com/media/1/200/token.jpg",
+        timeout_seconds=5,
+        fetcher=lambda url, timeout=30: (_ for _ in ()).throw(URLError("dns not ready")),
+    )
+
+    assert result.status_code == 530
+    assert result.content_type == "text/plain; charset=utf-8"
+    assert result.payload == b"cf-body"
+
+
+def test_run_tunnel_smoke_for_draft_retries_transient_http_errors_before_success(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    connection, draft = _build_ready_draft(tmp_path)
+    stopped: list[str] = []
+    sleep_calls: list[float] = []
+    fetch_attempts = {"count": 0}
+
+    class FakeSession:
+        provider = "cloudflared"
+        public_url_prefix = "https://abc.trycloudflare.com"
+        secret = "topsecret"
+        ttl_seconds = 600
+
+    class FakeResponse:
+        status = 200
+
+        def __init__(self):
+            self.headers = {"Content-Type": "image/jpeg"}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def read(self):
+            return b"image-bytes"
+
+    def flaky_fetcher(url, timeout=30):
+        fetch_attempts["count"] += 1
+        if fetch_attempts["count"] < 3:
+            raise HTTPError(
+                url=url,
+                code=530,
+                msg="origin not ready",
+                hdrs={"Content-Type": "text/plain; charset=utf-8"},
+                fp=BytesIO(b"origin pending"),
+            )
+        return FakeResponse()
+
+    monkeypatch.setattr("post_relay.tunnel_staging.start_tunnel_session", lambda **kwargs: FakeSession())
+    monkeypatch.setattr("post_relay.tunnel_staging.stop_tunnel_session", lambda **kwargs: stopped.append("stopped"))
+    monkeypatch.setattr(
+        "post_relay.tunnel_staging.plan_tunnel_staging_for_draft",
+        lambda connection, draft_id, *, db_path: type(
+            "Plan",
+            (),
+            {
+                "media_items": [
+                    type("Item", (), {"public_url": "https://abc.trycloudflare.com/media/1/200/token.jpg"})()
+                ]
+            },
+        )(),
+    )
+    timestamps = iter([10.0, 11.2, 20.0, 20.8])
+
+    report = run_tunnel_smoke_for_draft(
+        connection,
+        draft.id,
+        db_path=tmp_path / "post_relay.sqlite",
+        fetch_timeout_seconds=5,
+        retry_interval_seconds=0.5,
+        time_func=lambda: next(timestamps),
+        sleep_func=lambda seconds: sleep_calls.append(seconds),
+        dns_waiter=lambda *args, **kwargs: True,
+        fetcher=flaky_fetcher,
+    )
+
+    assert report.http_status == 200
+    assert fetch_attempts["count"] == 3
+    assert sleep_calls == [0.5, 0.5]
+    assert stopped == ["stopped"]
+
+
+def test_run_tunnel_smoke_for_draft_returns_curl_fallback_response_context(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    connection, draft = _build_ready_draft(tmp_path)
+    stopped: list[str] = []
+
+    class FakeSession:
+        provider = "cloudflared"
+        public_url_prefix = "https://abc.trycloudflare.com"
+        secret = "topsecret"
+        ttl_seconds = 600
+
+    monkeypatch.setattr("post_relay.tunnel_staging.start_tunnel_session", lambda **kwargs: FakeSession())
+    monkeypatch.setattr("post_relay.tunnel_staging.stop_tunnel_session", lambda **kwargs: stopped.append("stopped"))
+    monkeypatch.setattr(
+        "post_relay.tunnel_staging.plan_tunnel_staging_for_draft",
+        lambda connection, draft_id, *, db_path: type(
+            "Plan",
+            (),
+            {
+                "media_items": [
+                    type("Item", (), {"public_url": "https://abc.trycloudflare.com/media/1/200/token.jpg"})()
+                ]
+            },
+        )(),
+    )
+    monkeypatch.setattr(
+        "post_relay.tunnel_staging._fetch_tunnel_media_with_curl",
+        lambda url, timeout_seconds: TunnelFetchResult(
+            payload=b"cf-body",
+            content_type="text/plain; charset=utf-8",
+            status_code=530,
+        ),
+    )
+    timestamps = iter([10.0, 11.2, 20.0, 20.4])
+
+    report = run_tunnel_smoke_for_draft(
+        connection,
+        draft.id,
+        db_path=tmp_path / "post_relay.sqlite",
+        time_func=lambda: next(timestamps),
+        dns_waiter=lambda *args, **kwargs: True,
+        fetcher=lambda url, timeout=30: (_ for _ in ()).throw(URLError("dns not ready")),
+    )
+
+    assert report.http_status == 530
+    assert report.content_type == "text/plain; charset=utf-8"
+    assert report.content_length == len(b"cf-body")
+    assert report.content_sha256 == sha256(b"cf-body").hexdigest()
+    assert stopped == ["stopped"]
+
+
+def test_run_tunnel_smoke_for_draft_raises_partial_http_error_with_context(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    connection, draft = _build_ready_draft(tmp_path)
+    stopped: list[str] = []
+
+    class FakeSession:
+        provider = "cloudflared"
+        public_url_prefix = "https://abc.trycloudflare.com"
+        secret = "topsecret"
+        ttl_seconds = 600
+
+    monkeypatch.setattr("post_relay.tunnel_staging.start_tunnel_session", lambda **kwargs: FakeSession())
+    monkeypatch.setattr("post_relay.tunnel_staging.stop_tunnel_session", lambda **kwargs: stopped.append("stopped"))
+    monkeypatch.setattr(
+        "post_relay.tunnel_staging.plan_tunnel_staging_for_draft",
+        lambda connection, draft_id, *, db_path: type(
+            "Plan",
+            (),
+            {
+                "media_items": [
+                    type("Item", (), {"public_url": "https://abc.trycloudflare.com/media/1/200/token.jpg"})()
+                ]
+            },
+        )(),
+    )
+    wall_times = iter([100.0, 100.2, 101.5])
+    monkeypatch.setattr("post_relay.tunnel_staging.time.time", lambda: next(wall_times))
+    timestamps = iter([10.0, 11.2, 20.0, 20.8])
+
+    with pytest.raises(TunnelSmokeFetchError) as error:
+        run_tunnel_smoke_for_draft(
+            connection,
+            draft.id,
+            db_path=tmp_path / "post_relay.sqlite",
+            fetch_timeout_seconds=1,
+            retry_interval_seconds=0.5,
+            time_func=lambda: next(timestamps),
+            dns_waiter=lambda *args, **kwargs: True,
+            fetcher=lambda url, timeout=30: (_ for _ in ()).throw(
+                HTTPError(
+                    url=url,
+                    code=530,
+                    msg="origin not ready",
+                    hdrs={"Content-Type": "text/plain; charset=utf-8"},
+                    fp=BytesIO(b"origin pending"),
+                )
+            ),
+        )
+
+    report = error.value.smoke_report
+    assert report.http_status == 530
+    assert report.content_type == "text/plain; charset=utf-8"
+    assert report.content_length == len(b"origin pending")
+    assert report.content_sha256 == sha256(b"origin pending").hexdigest()
+    assert stopped == ["stopped"]
+
+
+def test_run_tunnel_smoke_for_draft_raises_partial_fetch_error_with_context(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    connection, draft = _build_ready_draft(tmp_path)
+    stopped: list[str] = []
+
+    class FakeSession:
+        provider = "cloudflared"
+        public_url_prefix = "https://abc.trycloudflare.com"
+        secret = "topsecret"
+        ttl_seconds = 600
+
+    monkeypatch.setattr("post_relay.tunnel_staging.start_tunnel_session", lambda **kwargs: FakeSession())
+    monkeypatch.setattr("post_relay.tunnel_staging.stop_tunnel_session", lambda **kwargs: stopped.append("stopped"))
+    monkeypatch.setattr(
+        "post_relay.tunnel_staging.plan_tunnel_staging_for_draft",
+        lambda connection, draft_id, *, db_path: type(
+            "Plan",
+            (),
+            {
+                "media_items": [
+                    type("Item", (), {"public_url": "https://abc.trycloudflare.com/media/1/200/token.jpg"})()
+                ]
+            },
+        )(),
+    )
+    wall_times = iter([100.0, 101.1])
+    monkeypatch.setattr("post_relay.tunnel_staging.time.time", lambda: next(wall_times))
+    timestamps = iter([10.0, 11.2, 20.0, 20.8])
+
+    with pytest.raises(TunnelSmokeFetchError) as error:
+        run_tunnel_smoke_for_draft(
+            connection,
+            draft.id,
+            db_path=tmp_path / "post_relay.sqlite",
+            fetch_timeout_seconds=1,
+            time_func=lambda: next(timestamps),
+            dns_waiter=lambda *args, **kwargs: True,
+            fetcher=lambda url, timeout=30: (_ for _ in ()).throw(URLError("dns not ready")),
+        )
+
+    report = error.value.smoke_report
+    assert report.smoke_run_id.startswith(f"tunnel-smoke-{draft.id}-")
+    assert report.provider == "cloudflared"
+    assert report.public_url_prefix == "https://abc.trycloudflare.com"
+    assert report.media_url == "https://abc.trycloudflare.com/media/1/200/token.jpg"
+    assert report.http_status == 0
+    assert report.fetch_seconds == pytest.approx(0.8)
     assert stopped == ["stopped"]
 
 
@@ -376,6 +946,7 @@ def test_cli_tunnel_smoke_writes_json_artifact(tmp_path: Path, monkeypatch: pyte
             http_status=200,
             content_type="image/jpeg",
             content_length=11,
+            content_sha256="abc123",
             launch_within_target=True,
             mutation_statement="Smoke run starts and stops a local tunnel session.",
         ),
@@ -403,7 +974,141 @@ def test_cli_tunnel_smoke_writes_json_artifact(tmp_path: Path, monkeypatch: pyte
     assert payload["requested_provider"] == "cloudflared"
     assert payload["http_status"] == 200
     assert payload["provider"] == "cloudflared"
+    assert payload["content_sha256"] == "abc123"
     assert payload["ac6_1_status"] == "PASS"
+    assert payload["failure_kind"] is None
+    assert payload["hostname_resolution_failed"] is False
+
+
+def test_cli_tunnel_smoke_audit_writes_fail_json_artifact(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr("post_relay.tunnel_staging.shutil.which", lambda _name: None)
+    json_path = tmp_path / "artifacts" / "tunnel-smoke.json"
+
+    result = runner.invoke(
+        app,
+        [
+            "tunnel",
+            "smoke-audit",
+            "--post-id",
+            "1",
+            "--db",
+            str(tmp_path / "post_relay.sqlite"),
+            "--json-out",
+            str(json_path),
+        ],
+    )
+
+    payload = json.loads(json_path.read_text(encoding="utf-8"))
+    assert result.exit_code == 2
+    assert "Tunnel smoke audit" in result.output
+    assert "Smoke audit JSON written to" in result.output
+    assert payload["ac6_1_status"] == "FAIL"
+    assert len(payload["failures"]) >= 1
+    assert payload["failure_kind"] is None
+    assert payload["hostname_resolution_failed"] is False
+
+
+def test_cli_tunnel_smoke_audit_preserves_partial_context_on_fetch_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    connection, draft = _build_ready_draft(tmp_path)
+    json_path = tmp_path / "artifacts" / "tunnel-smoke.json"
+
+    monkeypatch.setattr(
+        "post_relay.cli.run_tunnel_smoke_for_draft",
+        lambda connection, draft_id, db_path, provider=None, requested_port=None: (_ for _ in ()).throw(
+            TunnelSmokeFetchError(
+                "<urlopen error [Errno 8] nodename nor servname provided, or not known>",
+                smoke_report=TunnelSmokeReport(
+                    smoke_run_id=f"tunnel-smoke-{draft_id}-abc12345",
+                    draft_id=draft_id,
+                    requested_provider=provider or "cloudflared",
+                    provider=provider or "cloudflared",
+                    public_url_prefix="https://abc.trycloudflare.com",
+                    media_url="https://abc.trycloudflare.com/media/1/200/token.jpg",
+                    launch_seconds=1.5,
+                    fetch_seconds=5.0,
+                    http_status=0,
+                    content_type="",
+                    content_length=0,
+                    content_sha256="",
+                    launch_within_target=True,
+                ),
+            )
+        ),
+    )
+
+    result = runner.invoke(
+        app,
+        [
+            "tunnel",
+            "smoke-audit",
+            "--post-id",
+            str(draft.id),
+            "--db",
+            str(tmp_path / "post_relay.sqlite"),
+            "--json-out",
+            str(json_path),
+        ],
+    )
+
+    payload = json.loads(json_path.read_text(encoding="utf-8"))
+    assert result.exit_code == 2
+    assert payload["ac6_1_status"] == "FAIL"
+    assert payload["failure_kind"] == "dns_resolution"
+    assert payload["hostname_resolution_failed"] is True
+    assert payload["provider"] == "cloudflared"
+    assert payload["public_url_prefix"] == "https://abc.trycloudflare.com"
+    assert payload["media_url"] == "https://abc.trycloudflare.com/media/1/200/token.jpg"
+    assert "Public URL prefix: https://abc.trycloudflare.com" in result.output
+
+
+def test_cli_tunnel_smoke_audit_writes_pass_json_artifact(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    connection, draft = _build_ready_draft(tmp_path)
+    json_path = tmp_path / "artifacts" / "tunnel-smoke.json"
+
+    monkeypatch.setattr(
+        "post_relay.cli.run_tunnel_smoke_for_draft",
+        lambda connection, draft_id, db_path, provider=None, requested_port=None: TunnelSmokeReport(
+            smoke_run_id=f"tunnel-smoke-{draft_id}-abc12345",
+            draft_id=draft_id,
+            requested_provider=provider or "cloudflared",
+            provider=provider or "cloudflared",
+            public_url_prefix="https://abc.trycloudflare.com",
+            media_url="https://abc.trycloudflare.com/media/1/200/token.jpg",
+            launch_seconds=1.5,
+            fetch_seconds=0.3,
+            http_status=200,
+            content_type="image/jpeg",
+            content_length=11,
+            content_sha256="abc123",
+            launch_within_target=True,
+            mutation_statement="Smoke run starts and stops a local tunnel session.",
+        ),
+    )
+
+    result = runner.invoke(
+        app,
+        [
+            "tunnel",
+            "smoke-audit",
+            "--post-id",
+            str(draft.id),
+            "--db",
+            str(tmp_path / "post_relay.sqlite"),
+            "--json-out",
+            str(json_path),
+        ],
+    )
+
+    payload = json.loads(json_path.read_text(encoding="utf-8"))
+    assert result.exit_code == 0
+    assert payload["ac6_1_status"] == "PASS"
+    assert payload["failure_kind"] is None
+    assert payload["hostname_resolution_failed"] is False
+    assert payload["provider"] == "cloudflared"
 
 
 def _build_ready_draft(tmp_path: Path):

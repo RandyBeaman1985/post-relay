@@ -62,11 +62,37 @@ def test_environment_variables_override_env_file_values(tmp_path, monkeypatch):
 
 def test_load_meta_graph_config_requires_access_token(monkeypatch):
     monkeypatch.delenv("POST_RELAY_USER_ACCESS_TOKEN", raising=False)
+    monkeypatch.delenv("META_ACCESS_TOKEN", raising=False)
 
     with pytest.raises(MetaGraphConfigError) as error:
         load_meta_graph_config(env_file=None)
 
-    assert "POST_RELAY_USER_ACCESS_TOKEN" in str(error.value)
+    assert "POST_RELAY_USER_ACCESS_TOKEN or META_ACCESS_TOKEN" in str(error.value)
+
+
+def test_load_meta_graph_config_accepts_standard_meta_env_names(tmp_path, monkeypatch):
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "\n".join(
+            [
+                "META_ACCESS_TOKEN=standard-meta-token",
+                "FACEBOOK_PAGE_ID=998312870038313",
+                "INSTAGRAM_ACCOUNT_ID=17841400498120050",
+                "META_APP_ID=app-id-123",
+                "META_APP_SECRET=app-secret-456",
+            ]
+        )
+    )
+    monkeypatch.delenv("POST_RELAY_USER_ACCESS_TOKEN", raising=False)
+    monkeypatch.delenv("META_ACCESS_TOKEN", raising=False)
+
+    config = load_meta_graph_config(env_file=env_file)
+
+    assert config.access_token == "standard-meta-token"
+    assert config.page_id == "998312870038313"
+    assert config.instagram_account_id == "17841400498120050"
+    assert config.app_id == "app-id-123"
+    assert config.app_secret == "app-secret-456"
 
 
 def test_redact_secrets_removes_token_and_app_secret_from_errors():
@@ -201,7 +227,9 @@ def test_meta_graph_client_token_exchange_requires_app_credentials():
         client.exchange_long_lived_user_token()
 
     assert "POST_RELAY_META_APP_ID" in str(error.value)
+    assert "META_APP_ID" in str(error.value)
     assert "POST_RELAY_META_APP_SECRET" in str(error.value)
+    assert "META_APP_SECRET" in str(error.value)
 
 
 def test_meta_graph_client_token_exchange_redacts_old_token_and_app_secret_from_errors():

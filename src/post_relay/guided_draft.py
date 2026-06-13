@@ -143,9 +143,9 @@ def build_guided_draft_package(
 
     if engine == "llm":
         settings = load_caption_generator_settings(env_file)
-        if not settings.api_key:
+        if not settings.api_key and not settings.auth_token:
             warnings.append(
-                "LLM engine unavailable: ANTHROPIC API key missing. Falling back to rule-based generator."
+                "LLM engine unavailable: Anthropic API credential missing. Falling back to rule-based generator."
             )
         else:
             resolved_model = resolve_caption_model(model, settings)
@@ -185,6 +185,7 @@ def build_guided_draft_package(
                 generation = generate_caption_options(
                     request,
                     api_key=settings.api_key,
+                    auth_token=settings.auth_token,
                     timeout_seconds=settings.timeout_seconds,
                     caption_generator=caption_generator,
                 )
@@ -234,6 +235,7 @@ def build_guided_draft_package(
                     status="validation_failed",
                     error_message=str(error),
                 )
+            connection.commit()
 
     package = GuidedDraftPackage(
         draft_id=draft.id,

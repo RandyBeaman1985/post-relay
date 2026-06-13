@@ -1869,6 +1869,38 @@ def record_hosted_service_health_observation(
     )
 
 
+def record_hosted_service_health_import(
+    connection,
+    *,
+    source_path: str,
+    source_sha256: str,
+    imported_count: int,
+    first_checked_at: Optional[str],
+    last_checked_at: Optional[str],
+    imported_at: Optional[str] = None,
+) -> None:
+    connection.execute(
+        """
+        insert into hosted_service_health_imports (
+            source_path,
+            source_sha256,
+            imported_count,
+            first_checked_at,
+            last_checked_at,
+            imported_at
+        ) values (?, ?, ?, ?, ?, ?)
+        """,
+        (
+            source_path,
+            source_sha256,
+            max(imported_count, 0),
+            first_checked_at,
+            last_checked_at,
+            imported_at or _now_iso(),
+        ),
+    )
+
+
 def summarize_hosted_service_health(connection, *, window_days: int) -> dict[str, Any]:
     reference = datetime.now(timezone.utc) - timedelta(days=window_days)
     row = connection.execute(
@@ -1893,10 +1925,70 @@ def summarize_hosted_service_health(connection, *, window_days: int) -> dict[str
         """,
         (reference.isoformat(timespec="seconds"),),
     ).fetchone()
+    oldest = connection.execute(
+        """
+        select status, detail, latency_ms, checked_at
+        from hosted_service_health_observations
+        where checked_at >= ?
+        order by checked_at asc, id asc
+        limit 1
+        """,
+        (reference.isoformat(timespec="seconds"),),
+    ).fetchone()
     total_checks = 0 if row is None or row[0] is None else int(row[0])
     successful_checks = 0 if row is None or row[1] is None else int(row[1])
     failed_checks = 0 if row is None or row[2] is None else int(row[2])
     observed_availability = 1.0 if total_checks == 0 else successful_checks / total_checks
+    oldest_payload = None
+    latest_payload = None
+    coverage_span_days = 0.0
+    if latest is not None:
+        latest_payload = {
+            "status": str(latest[0]),
+            "detail": str(latest[1]),
+            "latency_ms": int(latest[2]),
+            "checked_at": str(latest[3]),
+        }
+    if oldest is not None:
+        oldest_payload = {
+            "status": str(oldest[0]),
+            "detail": str(oldest[1]),
+            "latency_ms": int(oldest[2]),
+            "checked_at": str(oldest[3]),
+        }
+    if oldest_payload is not None and latest_payload is not None:
+        oldest_dt = datetime.fromisoformat(oldest_payload["checked_at"])
+        latest_dt = datetime.fromisoformat(latest_payload["checked_at"])
+        coverage_span_days = max((latest_dt - oldest_dt).total_seconds(), 0.0) / 86400.0
+    latest_import = connection.execute(
+        """
+        select source_path, source_sha256, imported_count, first_checked_at, last_checked_at, imported_at
+        from hosted_service_health_imports
+        where coalesce(last_checked_at, imported_at) >= ?
+        order by imported_at desc, id desc
+        limit 1
+        """,
+        (reference.isoformat(timespec="seconds"),),
+    ).fetchone()
+    if latest_import is None:
+        latest_import = connection.execute(
+            """
+            select source_path, source_sha256, imported_count, first_checked_at, last_checked_at, imported_at
+            from hosted_service_health_imports
+            order by imported_at desc, id desc
+            limit 1
+            """
+        ).fetchone()
+    latest_import_payload = None
+    if latest_import is not None:
+        latest_import_payload = {
+            "source_path": str(latest_import[0]),
+            "source_sha256": str(latest_import[1]),
+            "imported_count": int(latest_import[2]),
+            "first_checked_at": None if latest_import[3] in (None, "") else str(latest_import[3]),
+            "last_checked_at": None if latest_import[4] in (None, "") else str(latest_import[4]),
+            "imported_at": str(latest_import[5]),
+        }
     return {
         "window_days": window_days,
         "target_availability": 0.995,
@@ -1905,14 +1997,10 @@ def summarize_hosted_service_health(connection, *, window_days: int) -> dict[str
         "successful_checks": successful_checks,
         "failed_checks": failed_checks,
         "average_latency_ms": None if row is None or row[3] is None else float(row[3]),
-        "latest_observation": None
-        if latest is None
-        else {
-            "status": str(latest[0]),
-            "detail": str(latest[1]),
-            "latency_ms": int(latest[2]),
-            "checked_at": str(latest[3]),
-        },
+        "oldest_observation": oldest_payload,
+        "latest_observation": latest_payload,
+        "coverage_span_days": coverage_span_days,
+        "latest_import": latest_import_payload,
     }
 
 

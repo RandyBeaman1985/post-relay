@@ -1,0 +1,14 @@
+{
+  "platform": "macos",
+  "modules_dir": "/Users/daveyranda/Library/Application Support/Adobe/Lightroom/Modules",
+  "installed_plugin_root": "/Users/daveyranda/Library/Application Support/Adobe/Lightroom/Modules/post-relay.lrdevplugin",
+  "lightroom_app_path": "/Applications/Adobe Lightroom Classic/Adobe Lightroom Classic.app",
+  "checked_at": "",
+  "attested_by": "",
+  "lightroom_version": "15.3.1",
+  "publish_service_visible": false,
+  "publish_five_photos_ok": false,
+  "tested_photo_count": 0,
+  "evidence_reference": "",
+  "notes": "Set publish_service_visible/publish_five_photos_ok to true only after manual Lightroom runtime verification with the installed Post Relay Publish Service."
+}

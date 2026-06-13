@@ -16,6 +16,9 @@ from post_relay.meta_graph import MetaGraphClient, MetaGraphConfig
 from post_relay.publishing import (
     execute_reel_publish_validation,
     prepare_reel_publish_validation,
+    ReelPublishValidationAuditReport,
+    ReelPublishValidationResult,
+    write_reel_publish_validation_audit_report,
 )
 from post_relay.repository import (
     get_draft,
@@ -24,6 +27,7 @@ from post_relay.repository import (
 )
 from post_relay.scheduling import approve_draft_for_publishing, request_publish_approval, schedule_draft
 from post_relay.state import DraftState
+from post_relay.tunnel_staging import TunnelStartError
 from post_relay.video_validation import (
     ReelValidationError,
     extract_reel_thumbnail,
@@ -254,6 +258,8 @@ def test_execute_reel_publish_validation_tolerates_five_minute_processing_window
 def test_cli_validate_reel_publish_supports_tunnel_urls_in_dry_run(tmp_path: Path, monkeypatch):
     connection, draft = _build_reel_ready_draft(tmp_path)
 
+    monkeypatch.setattr("post_relay.cli.start_tunnel_session", lambda **kwargs: None)
+    monkeypatch.setattr("post_relay.cli.stop_tunnel_session", lambda **kwargs: None)
     monkeypatch.setattr(
         "post_relay.cli.resolve_tunnel_publish_image_urls",
         lambda connection, draft_id, *, db_path: ["https://tunnel.example/clip.mp4"],
@@ -283,6 +289,8 @@ def test_cli_validate_reel_publish_writes_json_artifact_for_dry_run(tmp_path: Pa
     connection, draft = _build_reel_ready_draft(tmp_path)
     json_path = tmp_path / "artifacts" / "reel-validation.json"
 
+    monkeypatch.setattr("post_relay.cli.start_tunnel_session", lambda **kwargs: None)
+    monkeypatch.setattr("post_relay.cli.stop_tunnel_session", lambda **kwargs: None)
     monkeypatch.setattr(
         "post_relay.cli.resolve_tunnel_publish_image_urls",
         lambda connection, draft_id, *, db_path: ["https://tunnel.example/clip.mp4"],
@@ -314,6 +322,225 @@ def test_cli_validate_reel_publish_writes_json_artifact_for_dry_run(tmp_path: Pa
     assert payload["meta_called"] is False
     assert payload["validation_run_id"].startswith(f"reel-validate-{draft.id}-")
     assert payload["video_url"] == "https://tunnel.example/clip.mp4"
+
+
+def test_cli_validate_reel_publish_autostarts_and_stops_tunnel_for_dry_run(tmp_path: Path, monkeypatch):
+    connection, draft = _build_reel_ready_draft(tmp_path)
+    lifecycle: list[str] = []
+
+    monkeypatch.setattr(
+        "post_relay.cli.start_tunnel_session",
+        lambda **kwargs: lifecycle.append("start"),
+    )
+    monkeypatch.setattr(
+        "post_relay.cli.stop_tunnel_session",
+        lambda **kwargs: lifecycle.append("stop"),
+    )
+    monkeypatch.setattr(
+        "post_relay.cli.resolve_tunnel_publish_image_urls",
+        lambda connection, draft_id, *, db_path: ["https://tunnel.example/clip.mp4"],
+    )
+
+    result = runner.invoke(
+        app,
+        [
+            "meta",
+            "validate-reel-publish",
+            "--post-id",
+            str(draft.id),
+            "--from-tunnel",
+            "--dry-run",
+            "--db",
+            str(tmp_path / "post_relay.sqlite"),
+        ],
+    )
+
+    assert result.exit_code == 0
+    assert lifecycle == ["start", "stop"]
+
+
+def test_cli_reel_publish_audit_writes_fail_json_artifact(tmp_path: Path):
+    json_path = tmp_path / "artifacts" / "reel-validation.json"
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setattr(
+        "post_relay.cli.start_tunnel_session",
+        lambda **kwargs: (_ for _ in ()).throw(TunnelStartError("cloudflared unavailable")),
+    )
+
+    try:
+        result = runner.invoke(
+            app,
+            [
+                "meta",
+                "reel-publish-audit",
+                "--post-id",
+                "1",
+                "--from-tunnel",
+                "--json-out",
+                str(json_path),
+                "--db",
+                str(tmp_path / "post_relay.sqlite"),
+                "--env-file",
+                str(tmp_path / ".env"),
+            ],
+        )
+    finally:
+        monkeypatch.undo()
+
+    payload = json.loads(json_path.read_text(encoding="utf-8"))
+    assert result.exit_code == 2
+    assert "Reel publish audit" in result.output
+    assert "Reel audit JSON written to" in result.output
+    assert payload["ac8_3_status"] == "FAIL"
+    assert payload["meta_called"] is False
+    assert "missing_meta_credentials" in payload["failure_kinds"]
+    assert payload["missing_meta_credentials"] is True
+    assert len(payload["failures"]) >= 1
+
+
+def test_cli_reel_publish_audit_autostarts_and_stops_tunnel(tmp_path: Path, monkeypatch):
+    connection, draft = _build_reel_ready_draft(tmp_path)
+    json_path = tmp_path / "artifacts" / "reel-validation.json"
+    lifecycle: list[str] = []
+
+    monkeypatch.setattr(
+        "post_relay.cli.start_tunnel_session",
+        lambda **kwargs: lifecycle.append("start"),
+    )
+    monkeypatch.setattr(
+        "post_relay.cli.stop_tunnel_session",
+        lambda **kwargs: lifecycle.append("stop"),
+    )
+    monkeypatch.setattr(
+        "post_relay.cli.resolve_tunnel_publish_image_urls",
+        lambda connection, draft_id, *, db_path: ["https://tunnel.example/clip.mp4"],
+    )
+    monkeypatch.setattr(
+        "post_relay.cli.load_meta_graph_config",
+        lambda env_file=None: MetaGraphConfig(access_token="token", instagram_account_id="ig-account"),
+    )
+    monkeypatch.setattr(
+        "post_relay.cli.execute_reel_publish_validation",
+        lambda *args, **kwargs: prepare_reel_publish_validation(connection, draft.id, video_url="https://tunnel.example/clip.mp4").__class__(
+            draft_id=draft.id,
+            status="published",
+            video_url="https://tunnel.example/clip.mp4",
+            video_url_sha256="abc123",
+            caption=prepare_reel_publish_validation(connection, draft.id, video_url="https://tunnel.example/clip.mp4").caption,
+            caption_sha256="def456",
+            container_id="container-1",
+            status_code="FINISHED",
+            published_media_id="media-1",
+            status_message="ok",
+            poll_attempts=2,
+            elapsed_seconds=10,
+        ),
+    )
+
+    result = runner.invoke(
+        app,
+        [
+            "meta",
+            "reel-publish-audit",
+            "--post-id",
+            str(draft.id),
+            "--from-tunnel",
+            "--json-out",
+            str(json_path),
+            "--db",
+            str(tmp_path / "post_relay.sqlite"),
+            "--env-file",
+            str(tmp_path / ".env"),
+        ],
+    )
+
+    assert result.exit_code == 0
+    assert lifecycle == ["start", "stop"]
+
+
+def test_write_reel_publish_audit_report_marks_missing_meta_credentials_structurally(tmp_path: Path):
+    draft_id = 2
+    json_path = tmp_path / "artifacts" / "reel-validation.json"
+    report = ReelPublishValidationAuditReport(
+        draft_id=draft_id,
+        validation_result=ReelPublishValidationResult(
+            draft_id=draft_id,
+            status="planned",
+            video_url="https://tunnel.example/clip.mp4",
+            caption="caption",
+            validation_run_id="reel-validate-2-abc123",
+            source_mode="tunnel",
+            meta_called=False,
+            video_url_sha256="abc123",
+            caption_sha256="def456",
+        ),
+        failures=("POST_RELAY_USER_ACCESS_TOKEN is required in the environment or private .env file",),
+    )
+    write_reel_publish_validation_audit_report(report, json_path)
+
+    payload = json.loads(json_path.read_text(encoding="utf-8"))
+    assert payload["failure_kinds"] == ["missing_access_token", "missing_meta_credentials"]
+    assert payload["missing_access_token"] is True
+    assert payload["missing_instagram_account_id"] is False
+    assert payload["missing_meta_credentials"] is True
+
+
+def test_cli_reel_publish_audit_writes_pass_json_artifact(tmp_path: Path, monkeypatch):
+    connection, draft = _build_reel_ready_draft(tmp_path)
+    json_path = tmp_path / "artifacts" / "reel-validation.json"
+
+    monkeypatch.setattr("post_relay.cli.start_tunnel_session", lambda **kwargs: None)
+    monkeypatch.setattr("post_relay.cli.stop_tunnel_session", lambda **kwargs: None)
+    monkeypatch.setattr(
+        "post_relay.cli.resolve_tunnel_publish_image_urls",
+        lambda connection, draft_id, *, db_path: ["https://tunnel.example/clip.mp4"],
+    )
+    monkeypatch.setattr(
+        "post_relay.cli.load_meta_graph_config",
+        lambda env_file=None: MetaGraphConfig(access_token="token", instagram_account_id="ig-account"),
+    )
+    monkeypatch.setattr(
+        "post_relay.cli.execute_reel_publish_validation",
+        lambda *args, **kwargs: prepare_reel_publish_validation(connection, draft.id, video_url="https://tunnel.example/clip.mp4").__class__(
+            draft_id=draft.id,
+            status="published",
+            video_url="https://tunnel.example/clip.mp4",
+            video_url_sha256="abc123",
+            caption=prepare_reel_publish_validation(connection, draft.id, video_url="https://tunnel.example/clip.mp4").caption,
+            caption_sha256="def456",
+            container_id="container-1",
+            status_code="FINISHED",
+            published_media_id="media-1",
+            status_message="ok",
+            poll_attempts=2,
+            elapsed_seconds=10,
+        ),
+    )
+
+    result = runner.invoke(
+        app,
+        [
+            "meta",
+            "reel-publish-audit",
+            "--post-id",
+            str(draft.id),
+            "--from-tunnel",
+            "--json-out",
+            str(json_path),
+            "--db",
+            str(tmp_path / "post_relay.sqlite"),
+            "--env-file",
+            str(tmp_path / ".env"),
+        ],
+    )
+
+    payload = json.loads(json_path.read_text(encoding="utf-8"))
+    assert result.exit_code == 0
+    assert payload["ac8_3_status"] == "PASS"
+    assert payload["status"] == "published"
+    assert payload["meta_called"] is True
+    assert payload["video_url_sha256"] == "abc123"
+    assert payload["caption_sha256"] == "def456"
 
 
 def _build_reel_ready_draft(tmp_path: Path):

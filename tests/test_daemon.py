@@ -179,6 +179,309 @@ def test_cli_lightroom_validate_plugin_writes_json_artifact(tmp_path: Path):
     assert payload["errors"] == []
 
 
+def test_cli_lightroom_runtime_audit_writes_fail_json_without_install_or_attestation(tmp_path: Path):
+    artifact_path = tmp_path / "lightroom-validation-macos.json"
+    modules_dir = tmp_path / "Lightroom" / "Modules"
+
+    from unittest.mock import patch
+
+    with patch("post_relay.lightroom_plugin.detect_lightroom_application", return_value=(None, None)):
+        result = runner.invoke(
+            app,
+            [
+                "lightroom",
+                "runtime-audit",
+                "--platform",
+                "macos",
+                "--modules-dir",
+                str(modules_dir),
+                "--json-out",
+                str(artifact_path),
+            ],
+        )
+
+    payload = json.loads(artifact_path.read_text(encoding="utf-8"))
+    assert result.exit_code == 2
+    assert "Lightroom runtime audit (macos)" in result.output
+    assert payload["detected_runtime_host_platform"] == "macos"
+    assert payload["detected_runtime_host_matches_requested_platform"] is True
+    assert payload["detected_lightroom_app_path"] is None
+    assert payload["detected_lightroom_version"] is None
+    assert payload["publish_service_visible"] is False
+    assert payload["publish_five_photos_ok"] is False
+    assert payload["installed_bundle_present"] is False
+
+
+def test_cli_lightroom_runtime_audit_passes_with_installed_bundle_and_attestation(tmp_path: Path):
+    modules_dir = tmp_path / "Lightroom" / "Modules"
+    runner.invoke(app, ["lightroom", "install-plugin", "--modules-dir", str(modules_dir)])
+    attestation_path = tmp_path / "runtime-attestation.json"
+    evidence_path = tmp_path / "lightroom-runtime-proof.txt"
+    evidence_path.write_text("lightroom runtime verification proof", encoding="utf-8")
+    installed_root = modules_dir / "post-relay.lrdevplugin"
+    attestation_path.write_text(
+        json.dumps(
+            {
+                "platform": "macos",
+                "modules_dir": modules_dir.as_posix(),
+                "installed_plugin_root": installed_root.as_posix(),
+                "checked_at": "2026-05-29T06:15:00Z",
+                "attested_by": "davey",
+                "publish_service_visible": True,
+                "publish_five_photos_ok": True,
+                "tested_photo_count": 5,
+                "evidence_reference": evidence_path.as_posix(),
+                "lightroom_version": "14.3",
+                "notes": "Manual runtime validation passed.",
+            }
+        ),
+        encoding="utf-8",
+    )
+    artifact_path = tmp_path / "lightroom-validation-macos.json"
+
+    from unittest.mock import patch
+
+    with patch("post_relay.lightroom_plugin.detect_lightroom_application", return_value=(None, None)):
+        result = runner.invoke(
+            app,
+            [
+                "lightroom",
+                "runtime-audit",
+                "--platform",
+                "macos",
+                "--modules-dir",
+                str(modules_dir),
+                "--attestation-file",
+                str(attestation_path),
+                "--json-out",
+                str(artifact_path),
+            ],
+        )
+
+    payload = json.loads(artifact_path.read_text(encoding="utf-8"))
+    assert result.exit_code == 0
+    assert payload["detected_lightroom_app_path"] is None
+    assert payload["detected_lightroom_version"] is None
+    assert payload["installed_bundle_present"] is True
+    assert payload["plugin_bundle_valid"] is True
+    assert payload["publish_service_visible"] is True
+    assert payload["publish_five_photos_ok"] is True
+    assert payload["attestation_attested_by"] == "davey"
+    assert payload["attestation_tested_photo_count"] == 5
+    assert payload["attestation_evidence_sha256"] is not None
+    assert payload["attestation_failures"] == []
+
+
+def test_cli_lightroom_runtime_audit_rejects_placeholder_like_attestation(tmp_path: Path):
+    modules_dir = tmp_path / "Lightroom" / "Modules"
+    runner.invoke(app, ["lightroom", "install-plugin", "--modules-dir", str(modules_dir)])
+    attestation_path = tmp_path / "runtime-attestation.json"
+    attestation_path.write_text(
+        json.dumps(
+            {
+                "platform": "macos",
+                "modules_dir": modules_dir.as_posix(),
+                "installed_plugin_root": (modules_dir / "post-relay.lrdevplugin").as_posix(),
+                "checked_at": "",
+                "attested_by": "",
+                "publish_service_visible": True,
+                "publish_five_photos_ok": True,
+                "tested_photo_count": 0,
+                "evidence_reference": "",
+                "lightroom_version": "",
+                "notes": "Set publish_service_visible/publish_five_photos_ok to true only after manual Lightroom runtime verification with the installed Post Relay Publish Service.",
+            }
+        ),
+        encoding="utf-8",
+    )
+    artifact_path = tmp_path / "lightroom-validation-macos.json"
+
+    from unittest.mock import patch
+
+    with patch(
+        "post_relay.lightroom_plugin.detect_lightroom_application",
+        return_value=("/Applications/Adobe Lightroom.app", "9.1"),
+    ):
+        result = runner.invoke(
+            app,
+            [
+                "lightroom",
+                "runtime-audit",
+                "--platform",
+                "macos",
+                "--modules-dir",
+                str(modules_dir),
+                "--attestation-file",
+                str(attestation_path),
+                "--json-out",
+                str(artifact_path),
+            ],
+        )
+
+    payload = json.loads(artifact_path.read_text(encoding="utf-8"))
+
+    assert result.exit_code == 2
+    assert "Runtime attestation is incomplete." in payload["errors"]
+    assert "Runtime attestation field 'lightroom_app_path' is missing." in payload["errors"]
+    assert "Runtime attestation field 'checked_at' is missing." in payload["errors"]
+    assert "Runtime attestation field 'attested_by' is missing." in payload["errors"]
+    assert "Runtime attestation field 'lightroom_version' is missing." in payload["errors"]
+    assert "Runtime attestation field 'tested_photo_count' must be at least 5." in payload["errors"]
+    assert "Runtime attestation notes still contain the generated placeholder text." in payload["errors"]
+    assert "Runtime attestation field 'checked_at' is missing." in payload["attestation_failures"]
+    assert payload["attestation_attested_by"] is None
+    assert payload["attestation_tested_photo_count"] == 0
+
+    payload = json.loads(artifact_path.read_text(encoding="utf-8"))
+    assert result.exit_code == 2
+    assert payload["attestation_present"] is False
+    assert "incomplete" in "\n".join(payload["errors"]).lower()
+
+
+def test_build_lightroom_runtime_report_detects_installed_app_version(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    from post_relay.lightroom_plugin import build_lightroom_runtime_validation_report
+
+    modules_dir = tmp_path / "Lightroom" / "Modules"
+    monkeypatch.setattr(
+        "post_relay.lightroom_plugin.detect_lightroom_application",
+        lambda platform: ("/Applications/Adobe Lightroom.app", "9.1"),
+    )
+    monkeypatch.setattr(
+        "post_relay.lightroom_plugin.detect_lightroom_plugin_runtime_load",
+        lambda **kwargs: (True, True, ("/Users/daveyranda/Library/Application Support/Adobe/Lightroom/Modules/post-relay.lrdevplugin/Info.lua",)),
+    )
+
+    report = build_lightroom_runtime_validation_report(platform="macos", modules_dir=modules_dir)
+
+    assert report.detected_lightroom_app_path == "/Applications/Adobe Lightroom.app"
+    assert report.detected_runtime_host_platform == "macos"
+    assert report.detected_runtime_host_matches_requested_platform is True
+    assert report.detected_lightroom_version == "9.1"
+    assert report.detected_lightroom_product_variant == "lightroom_cloud"
+    assert report.detected_lightroom_supported_for_plugin_sdk is False
+    assert report.detected_lightroom_process_running is True
+    assert report.detected_plugin_bundle_loaded is True
+    assert (
+        "Detected installed Adobe Lightroom app is not Lightroom Classic; the Lua Lightroom plugin SDK targets Lightroom Classic."
+        in report.errors
+    )
+
+
+def test_build_lightroom_runtime_report_flags_running_process_without_loaded_plugin(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    from post_relay.lightroom_plugin import build_lightroom_runtime_validation_report
+
+    modules_dir = tmp_path / "Lightroom" / "Modules"
+    installed_root = modules_dir / "post-relay.lrdevplugin"
+    installed_root.mkdir(parents=True)
+    for name in ("Info.lua", "PostRelayPublishServiceProvider.lua", "PostRelayPublishSettings.lua", "PostRelayHttp.lua"):
+        (installed_root / name).write_text("", encoding="utf-8")
+    monkeypatch.setattr(
+        "post_relay.lightroom_plugin.detect_lightroom_application",
+        lambda platform: ("/Applications/Adobe Lightroom.app", "9.1"),
+    )
+    monkeypatch.setattr(
+        "post_relay.lightroom_plugin.detect_lightroom_plugin_runtime_load",
+        lambda **kwargs: (True, False, ()),
+    )
+    monkeypatch.setattr(
+        "post_relay.lightroom_plugin._collect_plugin_bundle_errors",
+        lambda path: [],
+    )
+
+    report = build_lightroom_runtime_validation_report(platform="macos", modules_dir=modules_dir)
+
+    assert report.detected_lightroom_process_running is True
+    assert report.detected_plugin_bundle_loaded is False
+    assert "Running Lightroom process does not appear to have the installed Post Relay plugin bundle loaded." in report.errors
+
+
+def test_infer_lightroom_product_variant_distinguishes_classic_from_cloud():
+    from post_relay.lightroom_plugin import infer_lightroom_product_variant
+
+    assert infer_lightroom_product_variant("/Applications/Adobe Lightroom Classic.app") == "lightroom_classic"
+    assert (
+        infer_lightroom_product_variant("/Applications/Adobe Lightroom Classic/Adobe Lightroom Classic.app")
+        == "lightroom_classic"
+    )
+    assert infer_lightroom_product_variant(r"C:\\Program Files\\Adobe\\Adobe Lightroom Classic\\LightroomClassic.exe") == (
+        "lightroom_classic"
+    )
+    assert infer_lightroom_product_variant("/Applications/Adobe Lightroom.app") == "lightroom_cloud"
+    assert infer_lightroom_product_variant(r"C:\\Program Files\\Adobe\\Adobe Lightroom\\Lightroom.exe") == (
+        "lightroom_cloud"
+    )
+
+
+def test_detect_lightroom_application_finds_nested_macos_classic_bundle(monkeypatch: pytest.MonkeyPatch):
+    from pathlib import Path
+
+    from post_relay.lightroom_plugin import detect_lightroom_application
+
+    nested = "/Applications/Adobe Lightroom Classic/Adobe Lightroom Classic.app"
+
+    def fake_exists(self: Path) -> bool:
+        if self.as_posix() == nested:
+            return True
+        return False
+
+    monkeypatch.setattr(Path, "exists", fake_exists)
+    monkeypatch.setattr(
+        "post_relay.lightroom_plugin._read_lightroom_application_version",
+        lambda path, platform: "15.3.1",
+    )
+
+    detected_path, detected_version = detect_lightroom_application("macos")
+
+    assert detected_path == nested
+    assert detected_version == "15.3.1"
+
+
+def test_detect_lightroom_classic_entitlement_reads_creative_cloud_logs(monkeypatch, tmp_path: Path):
+    from post_relay.lightroom_plugin import detect_lightroom_classic_entitlement
+
+    logs_dir = tmp_path / "Library" / "Logs" / "CreativeCloud" / "ACC"
+    logs_dir.mkdir(parents=True)
+    (logs_dir / "ACC.log").write_text(
+        '05/28/26 02:44:36:377 | [INFO] | CCAppsUI: AppsStoreProvider: getAppsWithActiveLicense: [{"sapcode":"LTRM","codexVersion":"15.3"}]\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("post_relay.lightroom_plugin.sys.platform", "darwin")
+    monkeypatch.setattr("post_relay.lightroom_plugin.Path.home", lambda: tmp_path)
+
+    signal = detect_lightroom_classic_entitlement()
+
+    assert signal is not None
+    assert signal.detected_version == "15.3"
+    assert signal.source_path.endswith("/Library/Logs/CreativeCloud/ACC/ACC.log")
+
+
+def test_build_lightroom_runtime_report_flags_requested_platform_mismatch(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    from post_relay.lightroom_plugin import build_lightroom_runtime_validation_report
+
+    modules_dir = tmp_path / "Lightroom" / "Modules"
+    monkeypatch.setattr(
+        "post_relay.lightroom_plugin.current_lightroom_runtime_host_platform",
+        lambda: "macos",
+    )
+    monkeypatch.setattr(
+        "post_relay.lightroom_plugin.detect_lightroom_application",
+        lambda platform: (None, None),
+    )
+
+    report = build_lightroom_runtime_validation_report(platform="windows", modules_dir=modules_dir)
+
+    assert report.detected_runtime_host_platform == "macos"
+    assert report.detected_runtime_host_matches_requested_platform is False
+    assert (
+        "Requested Lightroom runtime validation platform 'windows' does not match the current host platform 'macos'. Capture this artifact on a matching host."
+        in report.errors
+    )
+
+
 def test_daemon_api_key_cli_is_stable(tmp_path: Path):
     db_path = tmp_path / "post_relay.sqlite"
 

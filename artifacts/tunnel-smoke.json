@@ -1,0 +1,21 @@
+{
+  "draft_id": 1,
+  "smoke_run_id": "tunnel-smoke-1-2de7613c",
+  "requested_provider": "cloudflared",
+  "provider": "cloudflared",
+  "public_url_prefix": "https://purple-loan-communications-essex.trycloudflare.com",
+  "media_url": "https://purple-loan-communications-essex.trycloudflare.com/media/1/1780081665/51edf6a7d095a1ce7a487a1fef4cf4143bd6a14a9359561b472b636676b9791c.jpg",
+  "launch_seconds": 3.1686577920000003,
+  "fetch_seconds": 0.3583337499999999,
+  "http_status": 200,
+  "content_type": "image/jpeg",
+  "content_length": 773,
+  "content_sha256": "f154f6a6fbfa39cdfb70ae37c9ca807d0a730e594bf21ac35234a4dd6035fb86",
+  "launch_within_target": true,
+  "ac6_1_status": "PASS",
+  "failure_kind": null,
+  "hostname_resolution_failed": false,
+  "failures": [],
+  "generated_at": "2026-05-29T18:57:50Z",
+  "mutation_statement": "Smoke run starts and stops a local tunnel session and reads media through the signed public URL. No Meta publishing endpoints were called."
+}

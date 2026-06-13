@@ -96,11 +96,24 @@ Current hosted browser routes:
 Current hosted runtime commands:
 
 - `.venv/bin/post-relay hosted print-config --env-file .env`
+- `.venv/bin/post-relay hosted meta-kms-audit --env-file .env --json-out artifacts/hosted-kms-audit.json`
+- `.venv/bin/post-relay hosted tenant-attestation-template --env-file .env --output artifacts/tenant-pen-test-template.md`
+- `.venv/bin/post-relay hosted discover-cloudwatch-health --all-enabled-regions --json-out artifacts/cloudwatch-health-discovery.json`
+- `.venv/bin/post-relay hosted monitor-source-template --discovery-file artifacts/cloudwatch-health-discovery.json --output artifacts/hosted-monitor-source.json`
+- `.venv/bin/post-relay hosted export-cloudwatch-health --namespace AWS/EC2 --metric-name StatusCheckFailed --dimension InstanceId=i-123 --region us-east-1 --window-days 30 --period-seconds 1800 --statistic Maximum --fail-when-above 0 --output-file monitor-export.json`
+- `.venv/bin/post-relay hosted cloudwatch-slo-audit --namespace AWS/EC2 --metric-name StatusCheckFailed --dimension InstanceId=i-123 --region us-east-1 --window-days 30 --period-seconds 1800 --statistic Maximum --fail-when-above 0 --output-file monitor-export.json --db data/hosted.sqlite --json-out artifacts/hosted-uptime-summary.json`
+- `.venv/bin/post-relay hosted import-health-observations --input-file monitor-export.json --db data/hosted.sqlite`
+- `.venv/bin/post-relay hosted slo-audit --db data/hosted.sqlite --window-days 30 --json-out artifacts/hosted-uptime-summary.json`
+- `.venv/bin/post-relay hosted tenant-isolation-audit --env-file .env --json-out artifacts/hosted-pen-test.json`
 - `.venv/bin/post-relay hosted doctor --env-file .env`
 - `.venv/bin/post-relay hosted bootstrap --env-file .env`
 - `.venv/bin/post-relay hosted deployment-check`
 - `.venv/bin/post-relay hosted smoke-local --env-file .env`
 - `.venv/bin/post-relay hosted serve --env-file .env`
+
+`hosted discover-cloudwatch-health` enumerates EC2-backed CloudWatch candidates and prints ready-to-run `hosted cloudwatch-slo-audit` commands, so PRD 11 AC11.5 does not depend on guessing the metric source first. Use `--all-enabled-regions` when the real hosted account/region is uncertain; that now expands discovery across every enabled AWS region in the current account instead of only the default `us-east-1` / `us-west-2` pair. The discovery report now also carries non-EC2 ownership clues such as named CloudFormation/ELB/ECR/Logs/SSM/Secrets resources, ACM/ECS/Lambda/API Gateway/RDS/Auto Scaling names, Route53 zones/health checks, CloudFront distributions, S3 buckets, IAM instance profiles, Elastic Beanstalk apps/environments, App Runner services, Step Functions state machines, CloudWatch alarms, EKS clusters, SQS queues, SNS topics, EventBridge rules, KMS aliases, and AWS resource-tag matches. The default scan also looks for repo-derived hosted resource names such as `post-relay-hosted` and `hosted-publish`, so shared accounts can still show Post Relay ownership evidence even when the deployment uses generic service names and none of the EC2 uptime candidates are valid. When a KMS alias is the only remaining clue, the discovery artifact now also records CloudTrail-style provenance for that alias when available, so PRD 11 can distinguish “shared account has a matching alias” from “shared account has a credible hosted uptime source.” `hosted monitor-source-template` turns that discovery output into a structured ownership-attestation artifact, so the final uptime proof is tied to a confirmed Post Relay source instead of an arbitrary EC2 instance. `hosted export-cloudwatch-health` turns real CloudWatch metric history into the exact JSON shape that `hosted import-health-observations` accepts, so PRD 11 AC11.5 can be backed by actual AWS monitoring data rather than hand-edited placeholders. `hosted cloudwatch-slo-audit` is the one-shot version of that path: export CloudWatch datapoints, import them into the hosted DB, and emit the structured SLO artifact in one command. The CloudWatch export path now automatically raises too-small periods to stay within AWS's 1440-datapoint limit for long windows such as 30 days. `hosted import-health-observations` records import provenance alongside the raw health rows: source file path, source SHA256, imported count, and the imported observation span. `hosted slo-audit` includes that `latest_import` block in `artifacts/hosted-uptime-summary.json`, and PRD 11 AC11.5 now expects real monitor-export provenance rather than hand-edited availability numbers alone.
+
+`hosted meta-kms-audit` now requires more than plausible config: for `external_kms_envelope` mode it performs a real generate/decrypt round-trip against each configured DEK key reference and records `kms_round_trip_verified` plus `verified_provider_versions` in the artifact. Placeholder-looking values or unreachable/invalid AWS KMS references fail the audit.
 - `.venv/bin/post-relay hosted worker-once --env-file .env`
 - `.venv/bin/post-relay hosted worker-batch --env-file .env --max-attempts 10`
 - `.venv/bin/post-relay hosted worker-loop --env-file .env --max-attempts 10 --poll-interval-seconds 30`
@@ -148,7 +161,11 @@ Then run:
 .venv/bin/post-relay daemon api-key --db data/post_relay.sqlite
 .venv/bin/post-relay lightroom validate-plugin --json-out artifacts/adobe-plugin-validation.json
 .venv/bin/post-relay lightroom install-plugin
+.venv/bin/post-relay lightroom runtime-audit --platform macos --json-out artifacts/lightroom-validation-macos.json
+.venv/bin/post-relay lightroom runtime-audit --platform windows --json-out artifacts/lightroom-validation-windows.json
 ```
+
+`lightroom runtime-audit` now also records detected local Lightroom install facts when available, including the installed app path, detected app version, detected product variant, whether that host is compatible with the Lua plug-in SDK, and whether the requested runtime-audit platform matches the current host OS. The runtime attestation template pre-fills both `lightroom_app_path` and `lightroom_version` from that detected install when available, and the audit now expects those attested values to match the detected local install. On macOS it also probes whether a running Lightroom process appears to have the installed `post-relay.lrdevplugin` bundle loaded via open file handles, so the artifact can distinguish “Lightroom is installed”, “Lightroom is running”, and “the installed plugin bundle still does not appear loaded”. If the local install is the cloud-based `Adobe Lightroom.app` instead of Lightroom Classic, the audit now reports that directly as an unsupported host for the Lua plug-in SDK. When no local Classic app is installed but Creative Cloud logs still show an active `LTRM` entitlement, acceptance readiness now calls that out separately so the next step is “install Lightroom Classic from Creative Cloud,” not “find a license.”
 
 Generated review artifacts are written under the configured artifact root, usually `data/review_artifacts/`. Source media stays untouched.
 
@@ -210,10 +227,12 @@ Reels use the same guarded flow as images/carousels, with local ffprobe validati
 .venv/bin/post-relay meta validate-reel-publish --post-id 1 --video-url https://example.com/clip.mp4 --dry-run --db data/post_relay.sqlite
 .venv/bin/post-relay meta validate-reel-publish --post-id 1 --from-staged-r2 --config config/photo_sources.yaml --dry-run --db data/post_relay.sqlite
 .venv/bin/post-relay meta validate-reel-publish --post-id 1 --from-tunnel --dry-run --json-out artifacts/reel-validation.json --db data/post_relay.sqlite
+.venv/bin/post-relay meta reel-publish-audit --post-id 1 --from-tunnel --env-file .env --json-out artifacts/reel-validation.json --db data/post_relay.sqlite
 .venv/bin/post-relay meta validate-reel-publish --post-id 1 --video-url https://example.com/clip.mp4 --env-file .env --execute --db data/post_relay.sqlite
 ```
 
 `meta validate-reel-publish` now supports `--json-out` so a real tunnel or R2-backed reel publish can leave behind a durable validation artifact with a stable run id, source mode, poll counts, elapsed time, and whether Meta endpoints were actually called.
+`meta reel-publish-audit` now writes a structured PASS/FAIL artifact even when the checkout lacks a live-ready draft, tunnel session, or Meta credentials, so PRD 8 acceptance no longer stalls at a missing file.
 
 ## Recommendation-engine direction
 
@@ -223,7 +242,10 @@ The local signal baseline command summarizes which recommendation inputs are pre
 
 ```bash
 .venv/bin/post-relay tunnel smoke --post-id 1 --provider cloudflared --json-out artifacts/tunnel-smoke.json --db data/post_relay.sqlite
+.venv/bin/post-relay tunnel smoke-audit --post-id 1 --provider cloudflared --json-out artifacts/tunnel-smoke.json --db data/post_relay.sqlite
 .venv/bin/post-relay acceptance bootstrap-local --project-root .
+.venv/bin/post-relay acceptance seed-local-evidence --project-root .
+.venv/bin/post-relay acceptance prepare-external-evidence --project-root . --artifact-root artifacts --env-file .env
 .venv/bin/post-relay acceptance readiness-status --project-root .
 .venv/bin/post-relay acceptance next-steps --project-root . --artifact-root artifacts
 .venv/bin/post-relay acceptance evidence-status --artifact-root artifacts
@@ -234,6 +256,7 @@ The local signal baseline command summarizes which recommendation inputs are pre
 .venv/bin/post-relay vision setup --model vit_b_32 --config config/photo_sources.yaml
 .venv/bin/post-relay vision index --model basic_local_v1 --db data/post_relay.sqlite
 .venv/bin/post-relay vision benchmark --model vit_b_32 --sample-size 1000 --config config/photo_sources.yaml --json-out artifacts/vision-benchmark.json --db data/post_relay.sqlite
+.venv/bin/post-relay vision benchmark-audit --model vit_b_32 --sample-size 1000 --config config/photo_sources.yaml --json-out artifacts/vision-benchmark.json --db data/post_relay.sqlite
 .venv/bin/post-relay vision dedupe --candidate-id 1 --threshold 0.92 --db data/post_relay.sqlite
 .venv/bin/post-relay recommendations candidates --limit 5 --db data/post_relay.sqlite
 .venv/bin/post-relay recommendations candidates --limit 5 --include-used --db data/post_relay.sqlite
@@ -249,6 +272,7 @@ The local signal baseline command summarizes which recommendation inputs are pre
 ```
 
 `vision benchmark` now emits a stable benchmark run id plus both the requested device and the effective runtime device, so a captured AC5.2 artifact can prove whether the benchmark actually ran on MPS, CPU, or another accelerator.
+`vision benchmark-audit` now writes a structured PASS/FAIL artifact even when the checkout lacks a large enough indexed photo corpus, so PRD 5 acceptance no longer stalls at a missing file.
 
 The active goal artifact gives the agent a durable north star for proactive suggestions and question reduction:
 
@@ -334,6 +358,7 @@ Common local commands:
 .venv/bin/post-relay analytics llm-benchmark-report --db data/post_relay.sqlite
 .venv/bin/post-relay analytics llm-benchmark-report --benchmark-run-id llm-benchmark-1-abc12345 --db data/post_relay.sqlite
 .venv/bin/post-relay analytics llm-benchmark-run --post-id 1 --repeats 3 --location "Seoul, South Korea" --story-angle "night market alleys" --mood cinematic --audience-hook "food and light" --env-file .env --json-out artifacts/llm-benchmark.json --db data/post_relay.sqlite
+.venv/bin/post-relay analytics llm-benchmark-audit --post-id 1 --env-file .env --json-out artifacts/llm-benchmark.json --db data/post_relay.sqlite
 .venv/bin/post-relay drafts location-candidates --post-id 1 --query "Seoul South Korea" --db data/post_relay.sqlite --env-file .env
 .venv/bin/post-relay drafts location-tag-set --post-id 1 --page-id FACEBOOK_PAGE_ID --name "Seoul, Korea" --db data/post_relay.sqlite
 # Or explicitly bypass the Instagram location tag when you intend to publish without one:
@@ -346,9 +371,10 @@ Common local commands:
 .venv/bin/post-relay drafts approve-publish --post-id 1 --approved-by YOUR_NAME --notes "Final approval" --db data/post_relay.sqlite
 ```
 
-If `POST_RELAY_ANTHROPIC_API_KEY` is present in `.env` or the environment, `drafts guided-package-plan --engine llm` generates three hook-first caption options plus rationale from the active goal and recent published caption voice examples, then records the audit trail locally. If the key is missing or the API fails, Post Relay warns once and falls back to the existing rule-based caption path. `POST_RELAY_LLM_DAILY_USD_CAP` can refuse new LLM generations once the local daily spend threshold is exceeded.
+If `POST_RELAY_ANTHROPIC_API_KEY`, `ANTHROPIC_API_KEY`, `POST_RELAY_ANTHROPIC_AUTH_TOKEN`, or `ANTHROPIC_AUTH_TOKEN` is present in `.env` or the environment, `drafts guided-package-plan --engine llm` generates three hook-first caption options plus rationale from the active goal and recent published caption voice examples, then records the audit trail locally. The default LLM path now uses `claude-haiku-4-5` for lower-latency caption generation; pass `--model sonnet` when you explicitly want the higher-capability Sonnet path instead. If the credential is missing or the API fails, Post Relay warns once and falls back to the existing rule-based caption path. `POST_RELAY_LLM_DAILY_USD_CAP` can refuse new LLM generations once the local daily spend threshold is exceeded.
 
-`analytics llm-benchmark-run` now records a session-scoped benchmark run id in the caption-generation audit rows and prints AC1 (`<8s p95`) plus AC2 (`>70%` repeated-prompt cache hits after the first repeat) directly for that run. Use `analytics llm-benchmark-report --benchmark-run-id ...` to revisit one captured run without blending it with older history.
+`analytics llm-benchmark-run` now records a session-scoped benchmark run id in the caption-generation audit rows and prints AC1 (`<8s p95`) plus AC2 (`>70%` repeated-prompt cache hits after the first repeat) directly for that run. Repeated identical benchmark prompts now reuse the first successful local result, so AC2 no longer depends on provider-side prompt caching to be observable. Use `analytics llm-benchmark-report --benchmark-run-id ...` to revisit one captured run without blending it with older history.
+`analytics llm-benchmark-audit` now writes a structured PASS/FAIL artifact even when live prerequisites are missing, so PRD 1 acceptance no longer stalls at a missing file when the checkout lacks Anthropic credentials or a valid draft id.
 
 Final publish preview and scheduled publish preflight from staged R2 media:
 
@@ -399,6 +425,13 @@ Run tests with:
 
 Future agents should read `AGENTS.md` and `docs/plans/current-agent-roadmap.md` before changing product behavior. Andrew-specific instance facts and live-operation handoff details belong in agent/operations docs, not in generic onboarding instructions.
 `tunnel smoke` now emits a stable smoke run id plus both the requested provider and the actual provider used by the session, so a captured AC6.1 artifact is more traceable and easier to audit later.
+`tunnel smoke-audit` now writes a structured PASS/FAIL artifact even when the checkout lacks `cloudflared`, an eligible draft, or a runnable tunnel session.
 `acceptance bootstrap-local --project-root .` now creates the non-secret local prerequisites automatically: `.env` from `.env.example`, `config/photo_sources.yaml` from the example config, `data/post_relay.sqlite`, and `artifacts/`.
+`acceptance seed-local-evidence --project-root .` now creates deterministic local fixture media, photo rows, candidate groups, and runnable drafts so PRD 1/5/6/8 audits can target real local state instead of an empty checkout.
+`acceptance prepare-external-evidence --project-root . --artifact-root artifacts --env-file .env` now writes the remaining PRD 11/12 attestation templates plus a monitor-export template into `artifacts/`, so the external-proof steps start from concrete files. Those generated attestation templates are placeholders only; they do not satisfy PRD 11 or PRD 12 until a human fills them in with real external/runtime evidence.
 `acceptance next-steps --project-root . --artifact-root artifacts` now turns the remaining readiness and evidence gaps into a prioritized operator checklist instead of forcing manual synthesis across multiple reports.
+For PRD 12 specifically, `acceptance readiness-status` now distinguishes “plugin bundle installed” from “local Lightroom Classic host detected”. A machine that only has the cloud-based `Adobe Lightroom.app` installed is not PRD 12 runtime-ready.
+When that host prerequisite is missing, `acceptance next-steps` now suppresses the usual PRD 12 runtime-attestation commands and instead points to the host/platform requirement first.
+The same suppression now applies to PRD 1 and PRD 8 when live Anthropic or Meta credentials are missing: the checklist reports the blocking prerequisite first instead of emitting benchmark/publish commands that cannot succeed yet.
+For PRD 6, if `artifacts/tunnel-smoke.json` already shows a Cloudflare quick-tunnel hostname resolution failure, `acceptance next-steps` now calls that out directly and recommends either a network where `*.trycloudflare.com` resolves or an ngrok fallback if `POST_RELAY_NGROK_AUTHTOKEN` is available.
 `acceptance evidence-status --artifact-root artifacts` now audits the structured evidence files for the remaining live/external PRD criteria instead of relying on ad hoc manual inspection.

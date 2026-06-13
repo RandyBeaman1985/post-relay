@@ -770,6 +770,20 @@ SCHEMA_STATEMENTS = [
     create index if not exists idx_hosted_service_health_observations_checked_at on hosted_service_health_observations(checked_at)
     """,
     """
+    create table if not exists hosted_service_health_imports (
+        id integer primary key autoincrement,
+        source_path text not null,
+        source_sha256 text not null,
+        imported_count integer not null,
+        first_checked_at text,
+        last_checked_at text,
+        imported_at text not null default current_timestamp
+    )
+    """,
+    """
+    create index if not exists idx_hosted_service_health_imports_imported_at on hosted_service_health_imports(imported_at)
+    """,
+    """
     create table if not exists billing_subscriptions (
         account_id text primary key,
         stripe_customer_id text not null,
@@ -1086,6 +1100,20 @@ HOSTED_POSTGRES_SCHEMA_STATEMENTS = [
     """,
     """
     create index if not exists idx_hosted_service_health_observations_checked_at on hosted_service_health_observations(checked_at)
+    """,
+    """
+    create table if not exists hosted_service_health_imports (
+        id bigserial primary key,
+        source_path text not null,
+        source_sha256 text not null,
+        imported_count integer not null,
+        first_checked_at timestamptz,
+        last_checked_at timestamptz,
+        imported_at timestamptz not null default now()
+    )
+    """,
+    """
+    create index if not exists idx_hosted_service_health_imports_imported_at on hosted_service_health_imports(imported_at)
     """,
     """
     create table if not exists billing_subscriptions (

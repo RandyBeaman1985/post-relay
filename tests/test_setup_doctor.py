@@ -74,6 +74,33 @@ def test_setup_doctor_reports_local_preview_ready_without_network_or_secret_outp
     assert "No network calls were made." in rendered
 
 
+def test_setup_doctor_accepts_meta_aliases_from_environment(tmp_path: Path, monkeypatch):
+    photo_root = tmp_path / "processed"
+    photo_root.mkdir()
+    artifact_root = tmp_path / "review_artifacts"
+    artifact_root.mkdir()
+    export_root = tmp_path / "publish_exports"
+    export_root.mkdir()
+    config_path = tmp_path / "photo_sources.yaml"
+    _write_config(config_path, photo_root, artifact_root, export_root)
+    db_path = tmp_path / "post_relay.sqlite"
+    connection = connect_db(db_path)
+    initialize_db(connection)
+    env_path = tmp_path / ".env"
+    env_path.write_text("", encoding="utf-8")
+    monkeypatch.setenv("META_ACCESS_TOKEN", "super-secret-token")
+    monkeypatch.setenv("FACEBOOK_PAGE_ID", "12345")
+    monkeypatch.setenv("INSTAGRAM_ACCOUNT_ID", "67890")
+
+    report = build_setup_doctor_report(config_path=config_path, db_path=db_path, env_file=env_path)
+    rendered = render_setup_doctor_report(report)
+
+    assert report.local_preview_ready is True
+    assert "PASS Meta env present" in rendered
+    assert "META_ACCESS_TOKEN" in rendered
+    assert "INSTAGRAM_ACCOUNT_ID" in rendered
+
+
 def test_setup_doctor_reports_actionable_missing_local_setup(tmp_path: Path):
     config_path = tmp_path / "missing-photo-sources.yaml"
     db_path = tmp_path / "missing.sqlite"

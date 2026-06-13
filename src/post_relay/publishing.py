@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from hashlib import sha256
 import json
 import re
 from dataclasses import dataclass
@@ -116,6 +117,8 @@ class ReelPublishValidationResult:
     source_mode: Optional[str] = None
     meta_called: bool = False
     generated_at: Optional[str] = None
+    video_url_sha256: Optional[str] = None
+    caption_sha256: Optional[str] = None
     container_id: Optional[str] = None
     status_code: Optional[str] = None
     published_media_id: Optional[str] = None
@@ -132,7 +135,9 @@ class ReelPublishValidationResult:
             f"Source mode: {self.source_mode or '<unknown>'}",
             f"Meta endpoints called: {'yes' if self.meta_called else 'no'}",
             f"Video URL: {self.video_url}",
+            f"Video URL SHA256: {self.video_url_sha256 or '<untracked>'}",
             f"Caption: {self.caption}",
+            f"Caption SHA256: {self.caption_sha256 or '<untracked>'}",
             f"Container ID: {self.container_id or '<not created>'}",
             f"Container status: {self.status_code or '<not checked>'}",
             f"Published media ID: {self.published_media_id or '<not published>'}",
@@ -141,6 +146,38 @@ class ReelPublishValidationResult:
         ]
         if self.status_message:
             lines.append(f"Status message: {self.status_message}")
+        return "\n".join(lines)
+
+
+@dataclass(frozen=True)
+class ReelPublishValidationAuditReport:
+    draft_id: int
+    validation_result: Optional[ReelPublishValidationResult]
+    failures: tuple[str, ...]
+    mutation_statement: str = "No posts, approvals, schedules, Discord, R2, or Meta state were changed."
+
+    @property
+    def ac8_3_status(self) -> str:
+        if self.validation_result is None:
+            return "FAIL"
+        if self.validation_result.status == "published" and self.validation_result.meta_called and not self.failures:
+            return "PASS"
+        return "FAIL"
+
+    def to_text(self) -> str:
+        lines = [
+            "Reel publish audit",
+            f"Post ID: {self.draft_id}",
+            f"AC8.3 status: {self.ac8_3_status}",
+        ]
+        if self.validation_result is not None:
+            lines.append(f"Validation run: {self.validation_result.validation_run_id or '<untracked>'}")
+            lines.append(f"Source mode: {self.validation_result.source_mode or '<unknown>'}")
+            lines.append(f"Meta endpoints called: {'yes' if self.validation_result.meta_called else 'no'}")
+            lines.append(f"Validation status: {self.validation_result.status}")
+        for failure in self.failures:
+            lines.append(f"- {failure}")
+        lines.append(self.mutation_statement)
         return "\n".join(lines)
 
 
@@ -154,7 +191,9 @@ def write_reel_publish_validation_report(result: ReelPublishValidationResult, pa
         "meta_called": result.meta_called,
         "generated_at": result.generated_at,
         "video_url": result.video_url,
+        "video_url_sha256": result.video_url_sha256,
         "caption": result.caption,
+        "caption_sha256": result.caption_sha256,
         "container_id": result.container_id,
         "status_code": result.status_code,
         "published_media_id": result.published_media_id,
@@ -164,6 +203,63 @@ def write_reel_publish_validation_report(result: ReelPublishValidationResult, pa
     }
     path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
     return path
+
+
+def write_reel_publish_validation_audit_report(report: ReelPublishValidationAuditReport, path: Path) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    result = report.validation_result
+    failure_kinds = classify_reel_publish_audit_failures(report.failures)
+    payload = {
+        "draft_id": report.draft_id,
+        "status": None if result is None else result.status,
+        "validation_run_id": None if result is None else result.validation_run_id,
+        "source_mode": None if result is None else result.source_mode,
+        "meta_called": False if result is None else result.meta_called,
+        "generated_at": None if result is None else result.generated_at,
+        "video_url": None if result is None else result.video_url,
+        "video_url_sha256": None if result is None else result.video_url_sha256,
+        "caption": None if result is None else result.caption,
+        "caption_sha256": None if result is None else result.caption_sha256,
+        "container_id": None if result is None else result.container_id,
+        "status_code": None if result is None else result.status_code,
+        "published_media_id": None if result is None else result.published_media_id,
+        "status_message": None if result is None else result.status_message,
+        "poll_attempts": 0 if result is None else result.poll_attempts,
+        "elapsed_seconds": 0 if result is None else result.elapsed_seconds,
+        "ac8_3_status": report.ac8_3_status,
+        "failure_kinds": failure_kinds,
+        "missing_access_token": "missing_access_token" in failure_kinds,
+        "missing_instagram_account_id": "missing_instagram_account_id" in failure_kinds,
+        "missing_meta_credentials": "missing_meta_credentials" in failure_kinds,
+        "failures": list(report.failures),
+        "mutation_statement": report.mutation_statement,
+    }
+    path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    return path
+
+
+def classify_reel_publish_audit_failures(failures: tuple[str, ...] | list[str]) -> list[str]:
+    normalized = [str(failure).lower() for failure in failures]
+    kinds: list[str] = []
+    if any(
+        "user_access_token" in failure and "required" in failure
+        or "meta_access_token" in failure and "required" in failure
+        or "access token" in failure and "required" in failure
+        for failure in normalized
+    ):
+        kinds.append("missing_access_token")
+    if any(
+        "instagram_account_id" in failure and "required" in failure
+        for failure in normalized
+    ):
+        kinds.append("missing_instagram_account_id")
+    if "missing_access_token" in kinds or "missing_instagram_account_id" in kinds:
+        kinds.append("missing_meta_credentials")
+    if any("tunnel" in failure and "not found" in failure for failure in normalized):
+        kinds.append("missing_tunnel_session")
+    if any("draft" in failure and "not found" in failure for failure in normalized):
+        kinds.append("missing_draft")
+    return kinds
 
 
 def resolve_staged_r2_publish_image_urls(
@@ -265,7 +361,7 @@ def execute_single_image_publish_validation(
     draft = _validate_single_image_ready_draft(connection, draft_id)
     _enforce_publish_schedule(draft, now=now, publish_now=publish_now)
     if not client.config.instagram_account_id:
-        raise PublishValidationError("POST_RELAY_INSTAGRAM_ACCOUNT_ID is required for publishing")
+        raise PublishValidationError("POST_RELAY_INSTAGRAM_ACCOUNT_ID or INSTAGRAM_ACCOUNT_ID is required for publishing")
 
     sanitized_image_url = _sanitize_url(image_url)
     caption = compose_final_meta_caption(draft)
@@ -404,7 +500,7 @@ def execute_carousel_publish_validation(
     draft = _validate_carousel_ready_draft(connection, draft_id, image_urls)
     _enforce_publish_schedule(draft, now=now, publish_now=publish_now)
     if not client.config.instagram_account_id:
-        raise PublishValidationError("POST_RELAY_INSTAGRAM_ACCOUNT_ID is required for publishing")
+        raise PublishValidationError("POST_RELAY_INSTAGRAM_ACCOUNT_ID or INSTAGRAM_ACCOUNT_ID is required for publishing")
 
     sanitized_image_urls = [_sanitize_url(image_url) for image_url in image_urls]
     caption = compose_final_meta_caption(draft)
@@ -552,7 +648,9 @@ def prepare_reel_publish_validation(
         draft_id=draft.id,
         status="planned",
         video_url=sanitized_video_url,
+        video_url_sha256=sha256(sanitized_video_url.encode("utf-8")).hexdigest(),
         caption=caption,
+        caption_sha256=sha256(caption.encode("utf-8")).hexdigest(),
     )
 
 
@@ -570,7 +668,7 @@ def execute_reel_publish_validation(
     draft = _validate_reel_ready_draft(connection, draft_id)
     _enforce_publish_schedule(draft, now=now, publish_now=publish_now)
     if not client.config.instagram_account_id:
-        raise PublishValidationError("POST_RELAY_INSTAGRAM_ACCOUNT_ID is required for publishing")
+        raise PublishValidationError("POST_RELAY_INSTAGRAM_ACCOUNT_ID or INSTAGRAM_ACCOUNT_ID is required for publishing")
 
     sanitized_video_url = _sanitize_url(video_url)
     caption = compose_final_meta_caption(draft)
@@ -662,7 +760,9 @@ def execute_reel_publish_validation(
             draft_id=draft.id,
             status="published",
             video_url=sanitized_video_url,
+            video_url_sha256=sha256(sanitized_video_url.encode("utf-8")).hexdigest(),
             caption=caption,
+            caption_sha256=sha256(caption.encode("utf-8")).hexdigest(),
             container_id=container_id,
             status_code=status_code,
             published_media_id=published_media_id,

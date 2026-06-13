@@ -11,9 +11,14 @@ import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
 
+from post_relay.db import connect_db, initialize_db
 from post_relay.hosted_api import HostedApiError
 from post_relay.hosted_runtime import (
     build_aws_kms_client,
+    build_hosted_meta_kms_audit_report,
+    build_hosted_slo_audit_report,
+    build_hosted_tenant_attestation_template,
+    build_hosted_tenant_isolation_audit_report,
     bootstrap_hosted_runtime_from_settings,
     build_hosted_publish_executor,
     HostedRedisPublishQueueClient,
@@ -182,6 +187,324 @@ def test_load_hosted_runtime_settings_reads_external_kms_env(tmp_path: Path):
     }
     assert settings.meta_active_dek_version == 2
     assert settings.meta_kms_region_name == "us-west-2"
+
+
+def test_build_hosted_meta_kms_audit_report_fails_for_legacy_mode(tmp_path: Path):
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "\n".join(
+            [
+                "POST_RELAY_HOSTED_MASTER_KEY=file-master-key",
+                f"POST_RELAY_HOSTED_DB={(tmp_path / 'hosted.sqlite').as_posix()}",
+            ]
+        )
+    )
+
+    settings = load_hosted_runtime_settings(env_file=env_file)
+    report = build_hosted_meta_kms_audit_report(settings)
+
+    assert report.ac11_2_status == "FAIL"
+    assert report.provider_mode == "legacy_master_key"
+    assert any("aws_kms" in item for item in report.failures)
+
+
+def test_build_hosted_meta_kms_audit_report_passes_for_external_kms_mode(tmp_path: Path):
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "\n".join(
+            [
+                "POST_RELAY_HOSTED_MASTER_KEY=hosted-master-key-prodlike",
+                f"POST_RELAY_HOSTED_DB={(tmp_path / 'hosted.sqlite').as_posix()}",
+                "POST_RELAY_HOSTED_META_KMS_PROVIDER=aws_kms",
+                "POST_RELAY_HOSTED_META_KEY_PROVIDER_REFERENCE=aws-kms://us-west-2/keyring/post-relay-meta",
+                'POST_RELAY_HOSTED_META_KEY_REFERENCES_JSON={"1":"arn:aws:kms:us-west-2:555555555555:key/current","2":"arn:aws:kms:us-west-2:555555555555:key/next"}',
+                "POST_RELAY_HOSTED_META_ACTIVE_DEK_VERSION=2",
+                "POST_RELAY_HOSTED_META_KMS_REGION=us-west-2",
+            ]
+        )
+    )
+
+    settings = load_hosted_runtime_settings(env_file=env_file)
+    report = build_hosted_meta_kms_audit_report(settings, kms_client=FakeKmsClient())
+
+    assert report.ac11_2_status == "PASS"
+    assert report.provider_mode == "external_kms_envelope"
+    assert report.kms_backed is True
+    assert report.kms_round_trip_verified is True
+    assert report.provider_reference == "aws-kms://us-west-2/keyring/post-relay-meta"
+    assert report.active_dek_version == 2
+    assert report.verified_provider_versions == [1, 2]
+    assert report.failures == ()
+
+
+def test_build_hosted_meta_kms_audit_report_fails_for_placeholder_local_values(tmp_path: Path):
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "\n".join(
+            [
+                "POST_RELAY_HOSTED_MASTER_KEY=local-hosted-master-key",
+                f"POST_RELAY_HOSTED_DB={(tmp_path / 'hosted.sqlite').as_posix()}",
+                "POST_RELAY_HOSTED_META_KMS_PROVIDER=aws_kms",
+                "POST_RELAY_HOSTED_META_KEY_PROVIDER_REFERENCE=aws-kms://us-west-2/keyring/post-relay-meta",
+                'POST_RELAY_HOSTED_META_KEY_REFERENCES_JSON={"1":"arn:aws:kms:us-west-2:123456789012:key/current"}',
+                "POST_RELAY_HOSTED_META_ACTIVE_DEK_VERSION=1",
+                "POST_RELAY_HOSTED_META_KMS_REGION=us-west-2",
+            ]
+        )
+    )
+
+    settings = load_hosted_runtime_settings(env_file=env_file)
+    report = build_hosted_meta_kms_audit_report(settings, kms_client=FakeKmsClient())
+
+    assert report.ac11_2_status == "FAIL"
+    assert report.kms_round_trip_verified is True
+    assert any("placeholder local/test value" in item for item in report.failures)
+    assert any("placeholder AWS account id 123456789012" in item for item in report.failures)
+
+
+def test_build_hosted_meta_kms_audit_report_fails_when_kms_round_trip_cannot_run(tmp_path: Path):
+    class FailingKmsClient:
+        def generate_data_key(self, *, key_reference: str, context: dict[str, object], length: int = 32) -> dict[str, bytes]:
+            raise RuntimeError("kms offline")
+
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "\n".join(
+            [
+                "POST_RELAY_HOSTED_MASTER_KEY=hosted-master-key-prodlike",
+                f"POST_RELAY_HOSTED_DB={(tmp_path / 'hosted.sqlite').as_posix()}",
+                "POST_RELAY_HOSTED_META_KMS_PROVIDER=aws_kms",
+                "POST_RELAY_HOSTED_META_KEY_PROVIDER_REFERENCE=aws-kms://us-west-2/keyring/post-relay-meta",
+                'POST_RELAY_HOSTED_META_KEY_REFERENCES_JSON={"1":"arn:aws:kms:us-west-2:555555555555:key/current"}',
+                "POST_RELAY_HOSTED_META_ACTIVE_DEK_VERSION=1",
+                "POST_RELAY_HOSTED_META_KMS_REGION=us-west-2",
+            ]
+        )
+    )
+
+    settings = load_hosted_runtime_settings(env_file=env_file)
+    report = build_hosted_meta_kms_audit_report(settings, kms_client=FailingKmsClient())
+
+    assert report.ac11_2_status == "FAIL"
+    assert report.kms_round_trip_verified is False
+    assert report.verified_provider_versions == []
+    assert any("round-trip verification did not succeed" in item for item in report.failures)
+
+
+def test_build_hosted_slo_audit_report_fails_without_observations(tmp_path: Path):
+    db_path = tmp_path / "hosted.sqlite"
+
+    report = build_hosted_slo_audit_report(db_path=db_path, window_days=30)
+
+    assert report.ac11_5_status == "FAIL"
+    assert report.total_checks == 0
+    assert report.missing_health_observations is True
+    assert report.missing_latest_import is True
+    assert "missing_health_observations" in report.failure_kinds
+    assert "missing_latest_import" in report.failure_kinds
+    assert any("missing" in item for item in report.failures)
+
+
+def test_build_hosted_slo_audit_report_fails_with_insufficient_observation_span(tmp_path: Path):
+    db_path = tmp_path / "hosted.sqlite"
+    connection = connect_db(db_path)
+    initialize_db(connection)
+    now = datetime.now(timezone.utc)
+    for days_ago, status, detail in (
+        (3, "ok", "healthy-1"),
+        (2, "ok", "healthy-2"),
+        (1, "ok", "healthy-3"),
+    ):
+        connection.execute(
+            """
+            insert into hosted_service_health_observations (status, detail, latency_ms, checked_at)
+            values (?, ?, ?, ?)
+            """,
+            (status, detail, 15, (now - timedelta(days=days_ago)).isoformat(timespec="seconds")),
+        )
+    connection.execute(
+        """
+        insert into hosted_service_health_imports (
+            source_path, source_sha256, imported_count, first_checked_at, last_checked_at, imported_at
+        ) values (?, ?, ?, ?, ?, ?)
+        """,
+        (
+            (tmp_path / "monitor-export.json").as_posix(),
+            "sha-short-span",
+            3,
+            (now - timedelta(days=3)).isoformat(timespec="seconds"),
+            (now - timedelta(days=1)).isoformat(timespec="seconds"),
+            now.isoformat(timespec="seconds"),
+        ),
+    )
+    connection.commit()
+
+    report = build_hosted_slo_audit_report(db_path=db_path, window_days=30)
+
+    assert report.ac11_5_status == "FAIL"
+    assert report.total_checks == 3
+    assert report.coverage_span_days < 29.0
+    assert report.latest_import is not None
+    assert report.insufficient_coverage_span is True
+    assert "insufficient_coverage_span" in report.failure_kinds
+    assert report.latest_import["source_sha256"] == "sha-short-span"
+    assert any("cover only" in item for item in report.failures)
+
+
+def test_build_hosted_slo_audit_report_passes_with_target_availability_and_30_day_span(tmp_path: Path):
+    db_path = tmp_path / "hosted.sqlite"
+    connection = connect_db(db_path)
+    initialize_db(connection)
+    now = datetime.now(timezone.utc)
+    for days_ago, status, detail in (
+        (29, "ok", "healthy-1"),
+        (14, "ok", "healthy-2"),
+        (0, "ok", "healthy-3"),
+    ):
+        connection.execute(
+            """
+            insert into hosted_service_health_observations (status, detail, latency_ms, checked_at)
+            values (?, ?, ?, ?)
+            """,
+            (status, detail, 15, (now - timedelta(days=days_ago)).isoformat(timespec="seconds")),
+        )
+    source_path = (tmp_path / "monitor-export.json").as_posix()
+    connection.execute(
+        """
+        insert into hosted_service_health_imports (
+            source_path, source_sha256, imported_count, first_checked_at, last_checked_at, imported_at
+        ) values (?, ?, ?, ?, ?, ?)
+        """,
+        (
+            source_path,
+            "sha-pass-span",
+            3,
+            (now - timedelta(days=29)).isoformat(timespec="seconds"),
+            now.isoformat(timespec="seconds"),
+            now.isoformat(timespec="seconds"),
+        ),
+    )
+    connection.commit()
+
+    report = build_hosted_slo_audit_report(db_path=db_path, window_days=30)
+
+    assert report.ac11_5_status == "PASS"
+    assert report.total_checks == 3
+    assert report.failed_checks == 0
+    assert report.observed_availability == 1.0
+    assert report.coverage_span_days >= 29.0
+    assert report.latest_import == {
+        "source_path": source_path,
+        "source_sha256": "sha-pass-span",
+        "imported_count": 3,
+        "first_checked_at": (now - timedelta(days=29)).isoformat(timespec="seconds"),
+        "last_checked_at": now.isoformat(timespec="seconds"),
+        "imported_at": now.isoformat(timespec="seconds"),
+    }
+
+
+def test_build_hosted_tenant_isolation_audit_report_requires_external_attestation(tmp_path: Path):
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "\n".join(
+            [
+                "POST_RELAY_HOSTED_MASTER_KEY=file-master-key",
+                f"POST_RELAY_HOSTED_DB={(tmp_path / 'hosted.sqlite').as_posix()}",
+            ]
+        )
+    )
+
+    settings = load_hosted_runtime_settings(env_file=env_file)
+    report = build_hosted_tenant_isolation_audit_report(settings)
+
+    assert report.local_checks_passed is True
+    assert report.external_attestation_present is False
+    assert report.missing_external_attestation is True
+    assert "missing_external_attestation" in report.failure_kinds
+    assert report.ac11_3_status == "FAIL"
+    assert any("External pen-test attestation is missing." == item for item in report.failures)
+
+
+def test_build_hosted_tenant_isolation_audit_report_passes_with_attestation(tmp_path: Path):
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "\n".join(
+            [
+                "POST_RELAY_HOSTED_MASTER_KEY=file-master-key",
+                f"POST_RELAY_HOSTED_DB={(tmp_path / 'hosted.sqlite').as_posix()}",
+            ]
+        )
+    )
+
+    settings = load_hosted_runtime_settings(env_file=env_file)
+    evidence_path = tmp_path / "tenant-pen-test-report.txt"
+    evidence_path.write_text("tenant isolation external assessment proof", encoding="utf-8")
+    report = build_hosted_tenant_isolation_audit_report(
+        settings,
+        external_attestation_text="\n".join(
+            [
+                "# Hosted Tenant Isolation External Attestation",
+                "- Assessor / firm: Example Security LLC",
+                "- Assessment date: 2026-05-29",
+                "- Scope: Hosted tenant-isolation API and worker surfaces",
+                "- Environment / deployment tested: staging",
+                "- Authentication model verified: bearer api tokens and tenant-bound sessions",
+                "- Cross-tenant draft/media access attempts performed: yes, no leakage observed",
+                "- Cross-tenant publish history / worker visibility attempts performed: yes, isolated correctly",
+                "- Key rotation / token isolation checks performed: yes, tenant-bound metadata remained isolated",
+                "- Findings summary: no cross-tenant data exposure observed",
+                "- Residual risks / notes: none material",
+                f"- Evidence reference: {evidence_path.as_posix()}",
+                "- Conclusion: PASS only if no cross-tenant data exposure was observed. PASS",
+            ]
+        ),
+        external_attestation_source_path=tmp_path / "tenant-attestation.md",
+    )
+
+    assert report.local_checks_passed is True
+    assert report.external_attestation_present is True
+    assert report.external_attestation_fields["assessor_firm"] == "Example Security LLC"
+    assert report.external_attestation_fields["assessment_date"] == "2026-05-29"
+    assert report.external_attestation_fields["evidence_reference"] == evidence_path.as_posix()
+    assert report.external_attestation_evidence_sha256 is not None
+    assert "PASS" in report.external_attestation_fields["conclusion"]
+    assert report.external_attestation_failures == ()
+    assert report.ac11_3_status == "PASS"
+    assert report.failures == ()
+
+
+def test_build_hosted_tenant_isolation_audit_report_rejects_blank_template_attestation(tmp_path: Path):
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "\n".join(
+            [
+                "POST_RELAY_HOSTED_MASTER_KEY=file-master-key",
+                f"POST_RELAY_HOSTED_DB={(tmp_path / 'hosted.sqlite').as_posix()}",
+            ]
+        )
+    )
+
+    settings = load_hosted_runtime_settings(env_file=env_file)
+    report = build_hosted_tenant_isolation_audit_report(
+        settings,
+        external_attestation_text=build_hosted_tenant_attestation_template(db_path=tmp_path / "hosted.sqlite"),
+    )
+
+    assert report.local_checks_passed is True
+    assert report.external_attestation_present is False
+    assert report.incomplete_external_attestation is True
+    assert "incomplete_external_attestation" in report.failure_kinds
+    assert report.external_attestation_fields == {}
+    assert "External pen-test attestation section is blank: - Assessor / firm:" in report.external_attestation_failures
+    assert report.ac11_3_status == "FAIL"
+    assert any("External pen-test attestation is incomplete." == item for item in report.failures)
+    assert any(
+        "External pen-test attestation section is blank: - Assessor / firm:" == item for item in report.failures
+    )
+    assert any(
+        "External pen-test attestation still contains the generated template instructions." == item
+        for item in report.failures
+    )
 
 
 def test_build_redis_publish_queue_client_requires_redis_dependency(monkeypatch: pytest.MonkeyPatch):

@@ -23,6 +23,8 @@ POST_RELAY_META_GRAPH_BASE_URL=https://graph.facebook.com
 POST_RELAY_META_GRAPH_VERSION=v19.0
 ```
 
+`META_ACCESS_TOKEN` and `INSTAGRAM_ACCOUNT_ID` also work as compatible fallback names if those are what your shell or secret manager already exports.
+
 Each carousel image URL must be publicly reachable by Meta over HTTPS. Local filesystem paths are not accepted by the Graph media container endpoint. Prefer the staged-R2 path when possible so publish validation resolves the currently selected draft media order from recorded uploaded `draft_media` objects.
 
 ## Required draft state

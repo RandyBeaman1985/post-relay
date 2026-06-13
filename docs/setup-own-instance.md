@@ -81,7 +81,7 @@ brew install cloudflared
 .venv/bin/post-relay meta publish-scheduled --post-id 1 --from-tunnel --env-file .env --execute --db data/post_relay.sqlite
 ```
 
-Use `POST_RELAY_TUNNEL_PROVIDER=ngrok` only if you already have `ngrok` installed and an authtoken in `.env`. `--from-tunnel` and `--from-staged-r2` are mutually exclusive.
+Use `POST_RELAY_TUNNEL_PROVIDER=ngrok` only if you already have `ngrok` installed and an authtoken in `.env` (`POST_RELAY_NGROK_AUTHTOKEN` or `NGROK_AUTHTOKEN`). `--from-tunnel` and `--from-staged-r2` are mutually exclusive.
 
 This mode makes no Meta, Discord, or R2 calls. Source media is read but not moved, deleted, or modified.
 
@@ -110,9 +110,9 @@ Template files to commit and share:
 | --- | --- | --- | --- |
 | `POST_RELAY_META_APP_ID` | Meta login/validation/publishing | No | Meta app client ID. |
 | `POST_RELAY_META_APP_SECRET` | token extension/OAuth | Yes | Keep private. |
-| `POST_RELAY_USER_ACCESS_TOKEN` | Meta validation/publishing/insights | Yes | User token for your Facebook user and Page access. |
+| `POST_RELAY_USER_ACCESS_TOKEN` | Meta validation/publishing/insights | Yes | User token for your Facebook user and Page access. `META_ACCESS_TOKEN` also works as a compatible fallback. |
 | `POST_RELAY_FACEBOOK_PAGE_ID` | Meta validation/publishing | No | Your linked Facebook Page ID, not Andrew's. |
-| `POST_RELAY_INSTAGRAM_ACCOUNT_ID` | Meta validation/publishing/analytics | No | Your professional IG account ID, not Andrew's. |
+| `POST_RELAY_INSTAGRAM_ACCOUNT_ID` | Meta validation/publishing/analytics | No | Your professional IG account ID, not Andrew's. `INSTAGRAM_ACCOUNT_ID` also works as a compatible fallback. |
 | `POST_RELAY_META_GRAPH_BASE_URL` | Meta integration | No | Defaults to `https://graph.facebook.com`. |
 | `POST_RELAY_META_GRAPH_VERSION` | Meta integration | No | Defaults to the version in `.env.example`. |
 | `POST_RELAY_TEST_IMAGE_URL` | optional publish validation | No | Must be a public HTTPS image URL. |
@@ -152,6 +152,8 @@ POST_RELAY_USER_ACCESS_TOKEN=YOUR_PRIVATE_USER_ACCESS_TOKEN
 POST_RELAY_META_GRAPH_BASE_URL=https://graph.facebook.com
 POST_RELAY_META_GRAPH_VERSION=v19.0
 ```
+
+`META_ACCESS_TOKEN`, `INSTAGRAM_ACCOUNT_ID`, `META_APP_ID`, `META_APP_SECRET`, and `FACEBOOK_PAGE_ID` also work as compatible fallback names if you already have those exported in your shell or secret manager.
 
 Then discover visible Pages and linked Instagram professional accounts. Dry-run prints the planned read-only requests without network calls:
 
@@ -254,10 +256,13 @@ Optional Anthropic-backed caption generation uses only the guided package stage,
 
 ```bash
 POST_RELAY_ANTHROPIC_API_KEY=YOUR_KEY
+POST_RELAY_ANTHROPIC_AUTH_TOKEN=
 .venv/bin/post-relay drafts guided-package-plan --post-id 1 --engine llm --style "more playful" --env-file .env --db data/post_relay.sqlite
 .venv/bin/post-relay drafts caption-history --post-id 1 --db data/post_relay.sqlite
 .venv/bin/post-relay analytics llm-cost-summary --db data/post_relay.sqlite
 ```
+
+`ANTHROPIC_API_KEY`, `POST_RELAY_ANTHROPIC_AUTH_TOKEN`, and `ANTHROPIC_AUTH_TOKEN` also work as compatible fallback names if that is what your shell or secret manager already exports. In practice, a real API key is the safer default for provider-backed benchmark evidence because some organizations do not allow OAuth subscriber tokens for API calls.
 
 If the API key is missing or the API call fails, Post Relay falls back to the existing rule-based caption generator and preserves the same explicit `guided-package-accept` review gate before any caption is written to the post.
 

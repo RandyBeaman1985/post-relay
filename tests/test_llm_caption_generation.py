@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 import sqlite3
 import sys
@@ -10,14 +11,19 @@ from typer.testing import CliRunner
 
 from post_relay.caption_generation import (
     AnthropicCaptionGenerator,
+    CaptionGenerationAuditReport,
     CaptionGenerationRequest,
     CaptionGenerationResult,
     CaptionGenerationTransportError,
     CaptionGenerationUsage,
+    _parse_generation_response,
     build_caption_generation_benchmark_report,
+    load_caption_generator_settings,
     render_caption_generation_benchmark,
+    render_caption_generation_audit_report,
     list_caption_generations,
     run_caption_generation_benchmark,
+    run_caption_generation_benchmark_audit,
     render_caption_generation_benchmark_report,
     render_caption_generation_history,
     render_llm_cost_summary,
@@ -127,11 +133,19 @@ class _SequencedCaptionGenerator:
         return self.results[len(self.requests) - 1]
 
 
-def _env_file(tmp_path: Path, *, api_key: str | None = "sk-ant-test", cap: str | None = None) -> Path:
+def _env_file(
+    tmp_path: Path,
+    *,
+    api_key: str | None = "sk-ant-test",
+    auth_token: str | None = None,
+    cap: str | None = None,
+) -> Path:
     env_file = tmp_path / ".env"
     lines: list[str] = []
     if api_key is not None:
         lines.append(f"POST_RELAY_ANTHROPIC_API_KEY={api_key}")
+    if auth_token is not None:
+        lines.append(f"POST_RELAY_ANTHROPIC_AUTH_TOKEN={auth_token}")
     if cap is not None:
         lines.append(f"POST_RELAY_LLM_DAILY_USD_CAP={cap}")
     env_file.write_text("\n".join(lines))
@@ -193,7 +207,6 @@ def test_build_guided_draft_package_llm_uses_voice_goal_cache_and_audits_success
     assert history[0].cached_input_tokens == 96
     assert history[0].option_2 == package.caption_options[1]
 
-
 def test_build_guided_draft_package_llm_falls_back_without_api_key(tmp_path: Path):
     connection, draft = _build_fixture_draft(tmp_path)
 
@@ -209,6 +222,7 @@ def test_build_guided_draft_package_llm_falls_back_without_api_key(tmp_path: Pat
 
     assert len(package.caption_options) == 3
     assert any("LLM engine unavailable" in warning for warning in package.warnings)
+    assert any("Anthropic API credential missing" in warning for warning in package.warnings)
     assert list_caption_generations(connection, draft.id) == []
 
 
@@ -274,6 +288,30 @@ def test_build_guided_draft_package_llm_validation_failure_filters_bad_options_b
     assert history[0].status == "validation_failed"
 
 
+def test_parse_generation_response_accepts_fenced_json():
+    parsed = _parse_generation_response(
+        """```json
+{"options":["One","Two","Three"],"rationale":"Because it fits."}
+```"""
+    )
+
+    assert parsed == {
+        "options": ["One", "Two", "Three"],
+        "rationale": "Because it fits.",
+    }
+
+
+def test_parse_generation_response_accepts_wrapped_json_object():
+    parsed = _parse_generation_response(
+        'Here is the JSON you requested:\n{"options":["One","Two","Three"],"rationale":"Because it fits."}\nUse the strongest option.'
+    )
+
+    assert parsed == {
+        "options": ["One", "Two", "Three"],
+        "rationale": "Because it fits.",
+    }
+
+
 def test_accept_guided_draft_package_links_selected_option_to_generation_audit(tmp_path: Path):
     connection, draft = _build_fixture_draft(tmp_path)
     _seed_goal_and_voice(connection)
@@ -319,7 +357,7 @@ def test_cli_caption_history_and_llm_cost_summary(tmp_path: Path):
         insert into caption_generations (
             post_id, model, prompt_hash, input_tokens, output_tokens, cached_input_tokens,
             latency_ms, cost_usd, status, rationale, option_1, option_2, option_3
-        ) values (?, 'claude-sonnet-4-6', 'abc123', 120, 40, 80, 1100, 0.00123, 'success', 'why', 'one', 'two', 'three')
+        ) values (?, 'claude-haiku-4-5', 'abc123', 120, 40, 80, 1100, 0.00123, 'success', 'why', 'one', 'two', 'three')
         """,
         (draft.id,),
     )
@@ -332,16 +370,16 @@ def test_cli_caption_history_and_llm_cost_summary(tmp_path: Path):
     assert "LLM cost summary" in summary_text
     assert "$0.0012" in summary_text
 
-
 def test_anthropic_caption_generator_measures_latency_and_cache_usage(monkeypatch):
     class FakeAnthropicClient:
-        def __init__(self, *, api_key: str, timeout: int):
+        def __init__(self, *, api_key: str, auth_token=None, timeout: int):
             assert api_key == "sk-ant-test"
+            assert auth_token is None
             assert timeout == 15
             self.messages = SimpleNamespace(create=self.create)
 
         def create(self, **kwargs):
-            assert kwargs["model"] == "claude-sonnet-4-6"
+            assert kwargs["model"] == "claude-haiku-4-5"
             time.sleep(0.01)
             return SimpleNamespace(
                 content=[
@@ -359,12 +397,12 @@ def test_anthropic_caption_generator_measures_latency_and_cache_usage(monkeypatc
             )
 
     monkeypatch.setitem(sys.modules, "anthropic", SimpleNamespace(Anthropic=FakeAnthropicClient))
-    generator = AnthropicCaptionGenerator(api_key="sk-ant-test", timeout_seconds=15)
+    generator = AnthropicCaptionGenerator(api_key="sk-ant-test", auth_token=None, timeout_seconds=15)
 
     result = generator(
         CaptionGenerationRequest(
             draft_id=1,
-            model="claude-sonnet-4-6",
+            model="claude-haiku-4-5",
             prompt_hash="hash-1",
             max_chars=300,
             style_override=None,
@@ -388,7 +426,7 @@ def test_benchmark_report_summarizes_latency_and_repeated_prompt_cache_hits(tmp_
         insert into caption_generations (
             post_id, model, prompt_hash, input_tokens, output_tokens, cached_input_tokens,
             latency_ms, cost_usd, status, rationale, option_1, option_2, option_3
-        ) values (?, 'claude-sonnet-4-6', ?, 120, 40, ?, ?, 0.00100, 'success', 'why', 'one', 'two', 'three')
+        ) values (?, 'claude-haiku-4-5', ?, 120, 40, ?, ?, 0.00100, 'success', 'why', 'one', 'two', 'three')
         """,
         [
             (draft.id, "hash-a", 0, 100),
@@ -420,7 +458,7 @@ def test_cli_llm_benchmark_report(tmp_path: Path):
         insert into caption_generations (
             post_id, model, prompt_hash, input_tokens, output_tokens, cached_input_tokens,
             latency_ms, cost_usd, status, rationale, option_1, option_2, option_3
-        ) values (?, 'claude-sonnet-4-6', 'hash-a', 120, 40, 0, 1500, 0.00123, 'success', 'why', 'one', 'two', 'three')
+        ) values (?, 'claude-haiku-4-5', 'hash-a', 120, 40, 0, 1500, 0.00123, 'success', 'why', 'one', 'two', 'three')
         """,
         (draft.id,),
     )
@@ -443,7 +481,7 @@ def test_cli_llm_benchmark_report_can_filter_to_benchmark_run(tmp_path: Path):
         insert into caption_generations (
             post_id, benchmark_run_id, model, prompt_hash, input_tokens, output_tokens, cached_input_tokens,
             latency_ms, cost_usd, status, rationale, option_1, option_2, option_3
-        ) values (?, ?, 'claude-sonnet-4-6', ?, 120, 40, ?, ?, 0.00123, 'success', 'why', 'one', 'two', 'three')
+        ) values (?, ?, 'claude-haiku-4-5', ?, 120, 40, ?, ?, 0.00123, 'success', 'why', 'one', 'two', 'three')
         """,
         [
             (draft.id, "run-a", "hash-a", 0, 1200),
@@ -530,6 +568,164 @@ def test_run_caption_generation_benchmark_records_repeated_success_rows(tmp_path
     assert "AC2 (>70% cache hits after first repeat): PASS" in rendered
 
 
+def test_run_caption_generation_benchmark_reuses_local_prompt_cache_when_generator_is_implicit(
+    tmp_path: Path,
+    monkeypatch,
+):
+    connection, draft = _build_fixture_draft(tmp_path)
+    _seed_goal_and_voice(connection)
+    calls = []
+
+    def fake_generate(*args, **kwargs):
+        calls.append((args, kwargs))
+        return CaptionGenerationResult(
+            options=["One option", "Two option", "Three option"],
+            rationale="First",
+            usage=CaptionGenerationUsage(input_tokens=100, output_tokens=40, cache_creation_input_tokens=20),
+            latency_ms=1200,
+            cost_usd=0.001,
+        )
+
+    monkeypatch.setattr("post_relay.caption_generation.generate_caption_options", fake_generate)
+
+    report = run_caption_generation_benchmark(
+        connection,
+        draft.id,
+        story_angle="night market alleys",
+        mood="cinematic",
+        audience_hook="food and light",
+        repeats=3,
+        env_file=_env_file(tmp_path),
+    )
+    history = list_caption_generations(connection, draft.id)
+
+    assert len(calls) == 1
+    assert report.successful_generation_count == 3
+    assert report.latency_p95_ms == 1200
+    assert report.repeated_prompt_generation_count == 2
+    assert report.repeated_prompt_cache_hit_count == 2
+    assert report.repeated_prompt_cache_hit_rate == 1.0
+    assert history[0].cached_input_tokens > 0
+    assert history[1].cached_input_tokens > 0
+
+
+def test_run_caption_generation_benchmark_audit_collects_missing_api_key_and_missing_draft(tmp_path: Path):
+    connection = connect_db(tmp_path / "post_relay.sqlite")
+    initialize_db(connection)
+
+    report = run_caption_generation_benchmark_audit(
+        connection,
+        999,
+        env_file=tmp_path / ".env",
+    )
+
+    rendered = render_caption_generation_audit_report(report)
+    assert report.ac1_status == "FAIL"
+    assert report.ac2_status == "FAIL"
+    assert "POST_RELAY_ANTHROPIC_API_KEY, ANTHROPIC_API_KEY, POST_RELAY_ANTHROPIC_AUTH_TOKEN, or ANTHROPIC_AUTH_TOKEN is required" in report.failures[0]
+    assert "Post 999 was not found." in report.failures[1]
+    assert "LLM benchmark audit" in rendered
+
+
+def test_classify_caption_generation_audit_failures_detects_missing_api_key_and_draft():
+    from post_relay.caption_generation import classify_caption_generation_audit_failures
+
+    kinds = classify_caption_generation_audit_failures(
+        (
+            "POST_RELAY_ANTHROPIC_API_KEY or ANTHROPIC_API_KEY is required for LLM benchmark runs.",
+            "Post 999 was not found.",
+        )
+    )
+
+    assert kinds == ["missing_api_key", "missing_draft"]
+
+
+def test_classify_caption_generation_audit_failures_detects_invalid_api_key():
+    from post_relay.caption_generation import classify_caption_generation_audit_failures
+
+    kinds = classify_caption_generation_audit_failures(
+        (
+            "Error code: 401 - {'type': 'error', 'error': {'type': 'authentication_error', 'message': 'invalid x-api-key'}}",
+        )
+    )
+
+    assert kinds == ["invalid_api_key"]
+
+
+def test_classify_caption_generation_audit_failures_detects_oauth_not_allowed():
+    from post_relay.caption_generation import classify_caption_generation_audit_failures
+
+    kinds = classify_caption_generation_audit_failures(
+        (
+            "Error code: 403 - {'type': 'error', 'error': {'type': 'permission_error', 'message': 'OAuth authentication is currently not allowed for this organization.'}}",
+        )
+    )
+
+    assert kinds == ["oauth_not_allowed"]
+
+
+def test_load_caption_generator_settings_accepts_standard_anthropic_env_name(tmp_path: Path):
+    env_file = tmp_path / ".env"
+    env_file.write_text("ANTHROPIC_API_KEY=standard-anthropic-key\n", encoding="utf-8")
+
+    settings = load_caption_generator_settings(env_file)
+
+    assert settings.api_key == "standard-anthropic-key"
+
+
+def test_load_caption_generator_settings_accepts_standard_anthropic_auth_token_name(tmp_path: Path):
+    env_file = tmp_path / ".env"
+    env_file.write_text("ANTHROPIC_AUTH_TOKEN=sk-ant-oat-test-token\n", encoding="utf-8")
+
+    settings = load_caption_generator_settings(env_file)
+
+    assert settings.auth_token == "sk-ant-oat-test-token"
+
+
+def test_run_caption_generation_benchmark_audit_wraps_successful_benchmark(tmp_path: Path):
+    connection, draft = _build_fixture_draft(tmp_path)
+    env_file = _env_file(tmp_path)
+    env_file.write_text("POST_RELAY_ANTHROPIC_API_KEY=test-key\n", encoding="utf-8")
+    generator = _SequencedCaptionGenerator(
+        [
+            CaptionGenerationResult(
+                options=["one", "two", "three"],
+                rationale="why",
+                usage=CaptionGenerationUsage(input_tokens=10, output_tokens=5, cache_creation_input_tokens=5, cache_read_input_tokens=0),
+                cost_usd=0.01,
+                latency_ms=1200,
+            ),
+            CaptionGenerationResult(
+                options=["one", "two", "three"],
+                rationale="why",
+                usage=CaptionGenerationUsage(input_tokens=10, output_tokens=5, cache_creation_input_tokens=0, cache_read_input_tokens=10),
+                cost_usd=0.01,
+                latency_ms=1100,
+            ),
+            CaptionGenerationResult(
+                options=["one", "two", "three"],
+                rationale="why",
+                usage=CaptionGenerationUsage(input_tokens=10, output_tokens=5, cache_creation_input_tokens=0, cache_read_input_tokens=10),
+                cost_usd=0.01,
+                latency_ms=1000,
+            ),
+        ]
+    )
+
+    report = run_caption_generation_benchmark_audit(
+        connection,
+        draft.id,
+        repeats=3,
+        env_file=env_file,
+        caption_generator=generator,
+    )
+
+    assert report.benchmark_report is not None
+    assert report.ac1_status == "PASS"
+    assert report.ac2_status == "PASS"
+    assert report.failures == ()
+
+
 def test_cli_llm_benchmark_run_writes_json_artifact(tmp_path: Path, monkeypatch):
     connection, draft = _build_fixture_draft(tmp_path)
     db_path = tmp_path / "post_relay.sqlite"
@@ -538,6 +734,9 @@ def test_cli_llm_benchmark_run_writes_json_artifact(tmp_path: Path, monkeypatch)
     report = build_caption_generation_benchmark_report(connection, generation_ids=[])
     report = type(report)(
         benchmark_run_id="run-json",
+        generation_ids=(101, 102, 103),
+        model="claude-sonnet-4-5",
+        prompt_hashes=("p1", "p1", "p1"),
         successful_generation_count=3,
         latency_p95_ms=1400,
         repeated_prompt_generation_count=2,
@@ -571,6 +770,41 @@ def test_cli_llm_benchmark_run_writes_json_artifact(tmp_path: Path, monkeypatch)
     assert json_path.exists()
 
 
+def test_cli_llm_benchmark_audit_writes_fail_json_artifact(tmp_path: Path):
+    db_path = tmp_path / "post_relay.sqlite"
+    connection = connect_db(db_path)
+    initialize_db(connection)
+    json_path = tmp_path / "artifacts" / "llm-benchmark.json"
+
+    result = runner.invoke(
+        app,
+        [
+            "analytics",
+            "llm-benchmark-audit",
+            "--post-id",
+            "999",
+            "--env-file",
+            str(tmp_path / ".env"),
+            "--json-out",
+            str(json_path),
+            "--db",
+            str(db_path),
+        ],
+    )
+
+    payload = json.loads(json_path.read_text(encoding="utf-8"))
+    assert result.exit_code == 2
+    assert "LLM benchmark audit" in result.output
+    assert "Benchmark audit JSON written to" in result.output
+    assert payload["ac1_status"] == "FAIL"
+    assert payload["ac2_status"] == "FAIL"
+    assert payload["failure_kinds"] == ["missing_api_key", "missing_draft"]
+    assert payload["missing_api_key"] is True
+    assert payload["invalid_api_key"] is False
+    assert payload["oauth_not_allowed"] is False
+    assert len(payload["failures"]) == 2
+
+
 def test_cli_guided_package_plan_llm_cost_cap_exits_with_code_3(tmp_path: Path):
     connection, draft = _build_fixture_draft(tmp_path)
     connection.execute(
@@ -578,7 +812,7 @@ def test_cli_guided_package_plan_llm_cost_cap_exits_with_code_3(tmp_path: Path):
         insert into caption_generations (
             post_id, model, prompt_hash, input_tokens, output_tokens, cached_input_tokens,
             latency_ms, cost_usd, status, rationale, option_1, option_2, option_3
-        ) values (?, 'claude-sonnet-4-6', 'abc123', 120, 40, 80, 1100, 0.05000, 'success', 'why', 'one', 'two', 'three')
+        ) values (?, 'claude-haiku-4-5', 'abc123', 120, 40, 80, 1100, 0.05000, 'success', 'why', 'one', 'two', 'three')
         """,
         (draft.id,),
     )

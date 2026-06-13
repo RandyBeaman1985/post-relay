@@ -1,0 +1,29 @@
+{
+  "generated_at": "2026-05-29T16:46:21.019139+00:00",
+  "db_path": "data/hosted.sqlite",
+  "window_days": 30,
+  "target_availability": 0.995,
+  "observed_availability": 1.0,
+  "total_checks": 0,
+  "successful_checks": 0,
+  "failed_checks": 0,
+  "average_latency_ms": null,
+  "oldest_observation": null,
+  "latest_observation": null,
+  "coverage_span_days": 0.0,
+  "latest_import": null,
+  "failure_kinds": [
+    "missing_health_observations",
+    "insufficient_coverage_span",
+    "missing_latest_import"
+  ],
+  "missing_health_observations": true,
+  "insufficient_coverage_span": true,
+  "missing_latest_import": true,
+  "failures": [
+    "Hosted service health observations are missing for the requested SLO window.",
+    "Hosted service health observations cover only 0.00 days; at least 29.00 days are required.",
+    "Hosted service health import provenance is missing for the requested SLO window."
+  ],
+  "ac11_5_status": "FAIL"
+}

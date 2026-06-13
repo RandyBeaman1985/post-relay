@@ -582,7 +582,7 @@ def _publish_meta_destination(
         raise DestinationPublishError("Meta publishing requires public media URLs.")
     config = load_meta_graph_config(env_file=env_file)
     if not config.instagram_account_id:
-        raise DestinationPublishError("POST_RELAY_INSTAGRAM_ACCOUNT_ID is required for Meta publishing.")
+        raise DestinationPublishError("POST_RELAY_INSTAGRAM_ACCOUNT_ID or INSTAGRAM_ACCOUNT_ID is required for Meta publishing.")
     client = MetaGraphClient(config)
     if draft.post_type == "single_image":
         container = client.create_image_container(config.instagram_account_id, image_url=public_urls[0], caption=caption, location_id=location_id)
@@ -933,9 +933,14 @@ def _poll_mastodon_media(client: "MastodonClient", media_id: str) -> Mapping[str
 
 def load_threads_config(*, env_file: Optional[Path]) -> ThreadsConfig:
     values = _read_env_file(env_file)
-    access_token = os.environ.get("POST_RELAY_USER_ACCESS_TOKEN") or values.get("POST_RELAY_USER_ACCESS_TOKEN")
+    access_token = (
+        os.environ.get("POST_RELAY_USER_ACCESS_TOKEN")
+        or values.get("POST_RELAY_USER_ACCESS_TOKEN")
+        or os.environ.get("META_ACCESS_TOKEN")
+        or values.get("META_ACCESS_TOKEN")
+    )
     if not access_token:
-        raise DestinationConfigError("POST_RELAY_USER_ACCESS_TOKEN is required for Threads publishing.")
+        raise DestinationConfigError("POST_RELAY_USER_ACCESS_TOKEN or META_ACCESS_TOKEN is required for Threads publishing.")
     user_id = os.environ.get("POST_RELAY_THREADS_USER_ID") or values.get("POST_RELAY_THREADS_USER_ID") or "me"
     base_url = os.environ.get("POST_RELAY_THREADS_BASE_URL") or values.get("POST_RELAY_THREADS_BASE_URL") or THREADS_BASE_URL
     return ThreadsConfig(access_token=access_token, user_id=user_id, base_url=base_url.rstrip("/"))

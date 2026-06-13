@@ -22,6 +22,8 @@ POST_RELAY_META_GRAPH_VERSION=v19.0
 POST_RELAY_TEST_IMAGE_URL=<public HTTPS image URL for the exact safe test image>
 ```
 
+`META_ACCESS_TOKEN` and `INSTAGRAM_ACCOUNT_ID` also work as compatible fallback names if those are what your shell or secret manager already exports.
+
 The test image URL must be publicly reachable by Meta. Local filesystem paths are not accepted by the Graph media container endpoint.
 
 `POST_RELAY_TEST_CAPTION`, if present in `.env`, is only a local smoke-test helper value. The live publish command publishes the caption stored on the draft record, not the caption from `.env`.

@@ -1,0 +1,27 @@
+{
+  "generated_at": "2026-05-29T11:51:19.371681+00:00",
+  "db_path": "data/post_relay_hosted.sqlite",
+  "meta_kms_provider": "aws_kms",
+  "provider_mode": "external_kms_envelope",
+  "provider_reference": "aws-kms://us-west-2/keyring/post-relay-meta",
+  "kms_backed": true,
+  "active_dek_version": 1,
+  "rotation_compliance": {
+    "max_rotation_age_days": 90,
+    "active_version_age_days": 0,
+    "rotation_due": false,
+    "compliant": true
+  },
+  "available_provider_versions": [
+    1
+  ],
+  "available_provider_references": {
+    "1": "arn:aws:kms:us-west-2:273759452171:key/90f9137a-9c08-46bd-bbce-94e06fbdd9fc"
+  },
+  "kms_round_trip_verified": true,
+  "verified_provider_versions": [
+    1
+  ],
+  "failures": [],
+  "ac11_2_status": "PASS"
+}

@@ -1,0 +1,91 @@
+{
+  "region_names": [
+    "ap-northeast-1",
+    "ap-northeast-2",
+    "ap-northeast-3",
+    "ap-south-1",
+    "ap-southeast-1",
+    "ap-southeast-2",
+    "ca-central-1",
+    "eu-central-1",
+    "eu-north-1",
+    "eu-west-1",
+    "eu-west-2",
+    "eu-west-3",
+    "sa-east-1",
+    "us-east-1",
+    "us-east-2",
+    "us-west-1",
+    "us-west-2"
+  ],
+  "namespace": "AWS/EC2",
+  "metric_name": "StatusCheckFailed",
+  "statistic": "Maximum",
+  "period_seconds": 300,
+  "window_days": 30,
+  "fail_when_above": 0.0,
+  "keyword": "post-relay",
+  "candidate_count": 0,
+  "named_resource_matches": {
+    "cloudformation": [],
+    "load_balancers": [],
+    "target_groups": [],
+    "ecr": [],
+    "logs": [],
+    "ssm": [],
+    "secretsmanager": [],
+    "acm": [],
+    "ecs": [],
+    "lambda": [],
+    "apigateway": [],
+    "apigatewayv2": [],
+    "rds": [],
+    "autoscaling": [],
+    "kms": [
+      "alias/post-relay-meta-v1"
+    ],
+    "sqs": [],
+    "sns": [],
+    "eventbridge": [],
+    "eks": [],
+    "elasticbeanstalk": [],
+    "elasticbeanstalk_environments": [],
+    "route53": [],
+    "route53_health_checks": [],
+    "cloudfront": [],
+    "s3": [],
+    "iam_instance_profiles": [],
+    "apprunner": [],
+    "stepfunctions": [],
+    "cloudwatch_alarms": [],
+    "resource_tags": []
+  },
+  "named_resource_provenance": {
+    "kms": [
+      "alias/post-relay-meta-v1 (us-west-2): CreateAlias by root at 2026-05-29T11:51:18+00:00",
+      "alias/post-relay-meta-v1 (us-west-2): CreateKey by root at 2026-05-29T11:51:18+00:00",
+      "alias/post-relay-meta-v1 (us-west-2): DescribeKey by root at 2026-05-29T20:05:44+00:00",
+      "alias/post-relay-meta-v1 (us-west-2): DescribeKey by root at 2026-05-29T21:32:16+00:00",
+      "alias/post-relay-meta-v1 (us-west-2): GetKeyPolicy by root at 2026-05-29T21:40:50+00:00",
+      "alias/post-relay-meta-v1 (us-west-2): GetKeyPolicy by root at 2026-05-29T21:44:24+00:00",
+      "alias/post-relay-meta-v1 (us-west-2): GetKeyPolicy by root at 2026-05-29T21:45:43+00:00",
+      "alias/post-relay-meta-v1 (us-west-2): ListGrants by root at 2026-05-29T21:40:50+00:00",
+      "alias/post-relay-meta-v1 (us-west-2): ListGrants by root at 2026-05-29T21:44:24+00:00",
+      "alias/post-relay-meta-v1 (us-west-2): ListGrants by root at 2026-05-29T21:45:43+00:00",
+      "alias/post-relay-meta-v1 (us-west-2): ListResourceTags by root at 2026-05-29T20:05:45+00:00",
+      "alias/post-relay-meta-v1 (us-west-2): ListResourceTags by root at 2026-05-29T21:40:50+00:00",
+      "alias/post-relay-meta-v1 (us-west-2): ListResourceTags by root at 2026-05-29T21:44:24+00:00",
+      "alias/post-relay-meta-v1 (us-west-2): ListResourceTags by root at 2026-05-29T21:45:43+00:00"
+    ],
+    "kms_usage": [
+      "alias/post-relay-meta-v1 (us-west-2): Decrypt by arn:aws:iam::273759452171:root at 2026-05-29T11:51:19+00:00",
+      "alias/post-relay-meta-v1 (us-west-2): GenerateDataKey by arn:aws:iam::273759452171:root at 2026-05-29T11:51:19+00:00"
+    ],
+    "kms_bindings": [
+      "alias/post-relay-meta-v1 (us-west-2): key policy principals = arn:aws:iam::273759452171:root",
+      "alias/post-relay-meta-v1 (us-west-2): no grants",
+      "alias/post-relay-meta-v1 (us-west-2): no resource tags"
+    ]
+  },
+  "candidates": []
+}

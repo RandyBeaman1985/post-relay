@@ -675,6 +675,32 @@ def test_follower_fetch_cli_dry_run_makes_no_network_or_state_changes(tmp_path: 
     assert list_account_metric_snapshots(verify_connection) == []
 
 
+def test_follower_fetch_cli_missing_account_mentions_supported_env_names(tmp_path: Path):
+    db_path = tmp_path / "post_relay.sqlite"
+    env_file = tmp_path / ".env"
+    env_file.write_text("META_ACCESS_TOKEN=meta-token\n", encoding="utf-8")
+    connection = connect_db(db_path)
+    initialize_db(connection)
+    connection.close()
+
+    result = runner.invoke(
+        app,
+        [
+            "analytics",
+            "follower-fetch",
+            "--db",
+            str(db_path),
+            "--env-file",
+            str(env_file),
+        ],
+    )
+
+    assert result.exit_code == 1
+    assert "--instagram-account-id" in result.output
+    assert "POST_RELAY_INSTAGRAM_ACCOUNT_ID" in result.output
+    assert "INSTAGRAM_ACCOUNT_ID" in result.output
+
+
 def test_analytics_cadence_plan_lists_due_post_windows_and_weekly_account_check(tmp_path: Path):
     connection, draft, public_urls = _build_ready_carousel_with_exported_staged_media(tmp_path)
     _insert_successful_publish_attempt(connection, draft, public_urls)

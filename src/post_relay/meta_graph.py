@@ -135,18 +135,18 @@ def load_meta_graph_config(env_file: Optional[Path] = Path(".env")) -> MetaGraph
     def get(name: str) -> Optional[str]:
         return os.environ.get(name) or values.get(name)
 
-    access_token = get("POST_RELAY_USER_ACCESS_TOKEN")
+    access_token = get("POST_RELAY_USER_ACCESS_TOKEN") or get("META_ACCESS_TOKEN")
     if not access_token:
         raise MetaGraphConfigError(
-            "POST_RELAY_USER_ACCESS_TOKEN is required in the environment or private .env file"
+            "POST_RELAY_USER_ACCESS_TOKEN or META_ACCESS_TOKEN is required in the environment or private .env file"
         )
 
     return MetaGraphConfig(
         access_token=access_token,
-        page_id=get("POST_RELAY_FACEBOOK_PAGE_ID"),
-        instagram_account_id=get("POST_RELAY_INSTAGRAM_ACCOUNT_ID"),
-        app_id=get("POST_RELAY_META_APP_ID"),
-        app_secret=get("POST_RELAY_META_APP_SECRET"),
+        page_id=get("POST_RELAY_FACEBOOK_PAGE_ID") or get("FACEBOOK_PAGE_ID"),
+        instagram_account_id=get("POST_RELAY_INSTAGRAM_ACCOUNT_ID") or get("INSTAGRAM_ACCOUNT_ID"),
+        app_id=get("POST_RELAY_META_APP_ID") or get("META_APP_ID"),
+        app_secret=get("POST_RELAY_META_APP_SECRET") or get("META_APP_SECRET"),
         base_url=get("POST_RELAY_META_GRAPH_BASE_URL") or DEFAULT_META_GRAPH_BASE_URL,
         api_version=get("POST_RELAY_META_GRAPH_VERSION") or DEFAULT_META_GRAPH_VERSION,
     )
@@ -163,16 +163,16 @@ def load_meta_oauth_config(
     def get(name: str) -> Optional[str]:
         return os.environ.get(name) or values.get(name)
 
-    resolved_app_id = app_id or get("POST_RELAY_META_APP_ID")
-    resolved_app_secret = app_secret or get("POST_RELAY_META_APP_SECRET")
+    resolved_app_id = app_id or get("POST_RELAY_META_APP_ID") or get("META_APP_ID")
+    resolved_app_secret = app_secret or get("POST_RELAY_META_APP_SECRET") or get("META_APP_SECRET")
     if not resolved_app_id or not resolved_app_secret:
         raise MetaGraphConfigError(
-            "POST_RELAY_META_APP_ID and POST_RELAY_META_APP_SECRET are required for Meta OAuth login"
+            "POST_RELAY_META_APP_ID / META_APP_ID and POST_RELAY_META_APP_SECRET / META_APP_SECRET are required for Meta OAuth login"
         )
     return MetaGraphConfig(
-        access_token=get("POST_RELAY_USER_ACCESS_TOKEN") or "",
-        page_id=get("POST_RELAY_FACEBOOK_PAGE_ID"),
-        instagram_account_id=get("POST_RELAY_INSTAGRAM_ACCOUNT_ID"),
+        access_token=get("POST_RELAY_USER_ACCESS_TOKEN") or get("META_ACCESS_TOKEN") or "",
+        page_id=get("POST_RELAY_FACEBOOK_PAGE_ID") or get("FACEBOOK_PAGE_ID"),
+        instagram_account_id=get("POST_RELAY_INSTAGRAM_ACCOUNT_ID") or get("INSTAGRAM_ACCOUNT_ID"),
         app_id=resolved_app_id,
         app_secret=resolved_app_secret,
         base_url=get("POST_RELAY_META_GRAPH_BASE_URL") or DEFAULT_META_GRAPH_BASE_URL,
@@ -188,7 +188,7 @@ def build_meta_oauth_authorization_url(
     scopes: Iterable[str] = DEFAULT_META_OAUTH_SCOPES,
 ) -> str:
     if not config.app_id:
-        raise MetaGraphConfigError("POST_RELAY_META_APP_ID is required for Meta OAuth login")
+        raise MetaGraphConfigError("POST_RELAY_META_APP_ID or META_APP_ID is required for Meta OAuth login")
     params = parse.urlencode(
         {
             "client_id": config.app_id,
@@ -299,7 +299,7 @@ class MetaGraphClient:
     ) -> TokenExtensionResult:
         if not self.config.app_id or not self.config.app_secret:
             raise MetaGraphConfigError(
-                "POST_RELAY_META_APP_ID and POST_RELAY_META_APP_SECRET are required for Meta OAuth login"
+                "POST_RELAY_META_APP_ID / META_APP_ID and POST_RELAY_META_APP_SECRET / META_APP_SECRET are required for Meta OAuth login"
             )
         payload = self._request(
             "oauth/access_token",
@@ -327,7 +327,7 @@ class MetaGraphClient:
     def exchange_long_lived_user_token(self, *, now: Optional[datetime] = None) -> TokenExtensionResult:
         if not self.config.app_id or not self.config.app_secret:
             raise MetaGraphConfigError(
-                "POST_RELAY_META_APP_ID and POST_RELAY_META_APP_SECRET are required to extend a Meta user token"
+                "POST_RELAY_META_APP_ID / META_APP_ID and POST_RELAY_META_APP_SECRET / META_APP_SECRET are required to extend a Meta user token"
             )
         payload = self._request(
             "oauth/access_token",

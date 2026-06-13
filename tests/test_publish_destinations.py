@@ -31,6 +31,7 @@ from post_relay.publish_destinations import (
     render_publish_attempt_status,
     resolve_enabled_destinations,
     set_enabled_destinations,
+    load_threads_config,
 )
 from post_relay.repository import get_draft, list_candidate_groups, list_publish_attempts
 from post_relay.scheduling import (
@@ -87,6 +88,17 @@ def _write_destination_env(path: Path) -> Path:
         encoding="utf-8",
     )
     return path
+
+
+def test_load_threads_config_accepts_meta_access_token_alias(tmp_path: Path, monkeypatch):
+    env_file = tmp_path / ".env"
+    env_file.write_text("META_ACCESS_TOKEN=alias-meta-token\n", encoding="utf-8")
+    monkeypatch.delenv("POST_RELAY_USER_ACCESS_TOKEN", raising=False)
+    monkeypatch.delenv("META_ACCESS_TOKEN", raising=False)
+
+    config = load_threads_config(env_file=env_file)
+
+    assert config.access_token == "alias-meta-token"
 
 
 def test_draft_destinations_default_and_cli_set_show(tmp_path: Path):

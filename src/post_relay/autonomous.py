@@ -515,7 +515,9 @@ def run_autonomous_tick(
 
     settings = load_caption_generator_settings(env_file)
     if not settings.api_key:
-        raise AutonomousModeError("POST_RELAY_ANTHROPIC_API_KEY is required for autonomous mode.")
+        raise AutonomousModeError(
+            "POST_RELAY_ANTHROPIC_API_KEY, ANTHROPIC_API_KEY, POST_RELAY_ANTHROPIC_AUTH_TOKEN, or ANTHROPIC_AUTH_TOKEN is required for autonomous mode."
+        )
 
     draft = create_draft_from_candidate(connection, candidate.candidate_id)
     decision_ids.append(

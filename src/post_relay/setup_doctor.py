@@ -9,10 +9,10 @@ from urllib.parse import urlparse
 from post_relay.config import PostRelayConfig, load_config
 
 
-META_ENV_VARS = [
-    "POST_RELAY_USER_ACCESS_TOKEN",
-    "POST_RELAY_FACEBOOK_PAGE_ID",
-    "POST_RELAY_INSTAGRAM_ACCOUNT_ID",
+META_ENV_GROUPS = [
+    ("POST_RELAY_USER_ACCESS_TOKEN", "META_ACCESS_TOKEN"),
+    ("POST_RELAY_FACEBOOK_PAGE_ID", "FACEBOOK_PAGE_ID"),
+    ("POST_RELAY_INSTAGRAM_ACCOUNT_ID", "INSTAGRAM_ACCOUNT_ID"),
 ]
 
 DISCORD_ENV_VARS = [
@@ -49,7 +49,7 @@ def build_setup_doctor_report(config_path: Path, db_path: Path, env_file: Path) 
     """Build a no-network setup readiness report for a local Post Relay instance."""
     checks: List[DoctorCheck] = []
     next_commands: List[str] = []
-    env_values = _read_env_file(env_file)
+    env_values = {**_read_env_file(env_file), **os.environ}
     loaded_config: Optional[PostRelayConfig] = None
 
     if config_path.exists():
@@ -86,7 +86,7 @@ def build_setup_doctor_report(config_path: Path, db_path: Path, env_file: Path) 
         checks.append(DoctorCheck("SKIP", "publish export root not checked", "config unavailable"))
         checks.append(DoctorCheck("SKIP", "R2 staging not checked", "config unavailable"))
 
-    checks.append(_env_group_check("Meta env present", META_ENV_VARS, env_values, skip_label="Meta env optional"))
+    checks.append(_meta_env_group_check(env_values))
     checks.append(_env_group_check("Discord env present", DISCORD_ENV_VARS, env_values, skip_label="Discord env optional"))
 
     local_preview_ready = _local_preview_ready(checks)
@@ -229,6 +229,22 @@ def _env_group_check(label: str, required: Iterable[str], env_values: Dict[str, 
     if present:
         return DoctorCheck("WARN", label, f"missing: {', '.join(missing)}")
     return DoctorCheck("SKIP", skip_label, f"missing: {', '.join(missing)}")
+
+
+def _meta_env_group_check(env_values: Dict[str, str]) -> DoctorCheck:
+    missing: list[str] = []
+    present: list[str] = []
+    for aliases in META_ENV_GROUPS:
+        found = next((name for name in aliases if env_values.get(name)), None)
+        if found is None:
+            missing.append(" or ".join(aliases))
+        else:
+            present.append(found)
+    if not missing:
+        return DoctorCheck("PASS", "Meta env present", ", ".join(present))
+    if present:
+        return DoctorCheck("WARN", "Meta env present", f"missing: {', '.join(missing)}")
+    return DoctorCheck("SKIP", "Meta env optional", f"missing: {', '.join(missing)}")
 
 
 def _missing_env(required: Iterable[str], env_values: Dict[str, str]) -> List[str]:

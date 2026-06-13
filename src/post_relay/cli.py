@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+from contextlib import suppress
 from dataclasses import asdict, replace
 from datetime import datetime, timezone
+import hashlib
 import json
 from pathlib import Path
 import secrets
@@ -15,10 +17,12 @@ from post_relay.acceptance_evidence import (
     build_acceptance_next_steps_report,
     build_acceptance_readiness_report,
     bootstrap_acceptance_local_prerequisites,
+    render_acceptance_seed_report,
     render_acceptance_evidence_report,
     render_acceptance_bootstrap_report,
     render_acceptance_next_steps_report,
     render_acceptance_readiness_report,
+    seed_acceptance_local_evidence,
 )
 from post_relay.approvals import (
     DraftNotFound as ApprovalDraftNotFound,
@@ -65,11 +69,14 @@ from post_relay.caption_generation import (
     CaptionGenerationCostCapError,
     build_caption_generation_benchmark_report,
     load_caption_generator_settings,
+    render_caption_generation_audit_report,
     render_caption_generation_benchmark,
     render_caption_generation_benchmark_report,
     render_caption_generation_history,
     render_llm_cost_summary,
     run_caption_generation_benchmark,
+    run_caption_generation_benchmark_audit,
+    write_caption_generation_audit_report,
     write_caption_generation_benchmark_report,
 )
 from post_relay.candidates import build_candidate_groups
@@ -85,7 +92,12 @@ from post_relay.context_questions import (
     DraftNotFound as ContextDraftNotFound,
     generate_context_questions_for_draft,
 )
-from post_relay.db import connect_db, initialize_db
+from post_relay.db import (
+    connect_db,
+    connect_hosted_runtime_db,
+    initialize_db,
+    initialize_hosted_runtime_db,
+)
 from post_relay.drafts import CandidateNotFound, create_draft_from_candidate
 from post_relay.dm_guided_review import DmGuidedReviewError, handle_dm_guided_review_reply
 from post_relay.dm_intake import DmIntakeError, handle_dm_intake
@@ -131,11 +143,20 @@ from post_relay.guided_draft import (
 )
 from post_relay.hosted_runtime import (
     bootstrap_hosted_runtime_from_settings,
+    build_hosted_meta_kms_audit_error_report,
+    build_hosted_meta_kms_audit_report,
+    build_hosted_slo_audit_report,
+    build_hosted_tenant_attestation_template,
+    build_hosted_tenant_isolation_audit_error_report,
+    build_hosted_tenant_isolation_audit_report,
     build_hosted_service_health_from_settings,
     load_hosted_runtime_settings,
+    render_hosted_meta_kms_audit_report,
     render_hosted_local_smoke_report,
     render_hosted_runtime_bootstrap_report,
     render_hosted_service_health_report,
+    render_hosted_slo_audit_report,
+    render_hosted_tenant_isolation_audit_report,
     render_hosted_worker_loop_summary,
     render_hosted_runtime_settings,
     render_hosted_worker_batch_result,
@@ -145,6 +166,28 @@ from post_relay.hosted_runtime import (
     run_hosted_publish_worker_loop,
     run_hosted_publish_worker_once_from_settings,
     serve_hosted_api_from_settings,
+    write_hosted_meta_kms_audit_report,
+    write_hosted_slo_audit_report,
+    write_hosted_tenant_attestation_template,
+    write_hosted_tenant_isolation_audit_report,
+)
+from post_relay.hosted_api import (
+    HostedApiError,
+    record_hosted_service_health_import,
+    record_hosted_service_health_observation,
+)
+from post_relay.hosted_monitoring import (
+    HostedMonitoringError,
+    build_cloudwatch_monitor_source_template,
+    build_cloudwatch_health_export,
+    discover_enabled_aws_regions,
+    discover_cloudwatch_health_candidates,
+    parse_cloudwatch_dimensions,
+    render_cloudwatch_health_discovery_report,
+    render_cloudwatch_health_export_report,
+    write_cloudwatch_health_discovery_report,
+    write_cloudwatch_monitor_source_template,
+    write_cloudwatch_health_observations,
 )
 from post_relay.hosted_deployment import (
     build_hosted_deployment_report,
@@ -173,10 +216,16 @@ from post_relay.lightroom import (
 )
 from post_relay.lightroom_plugin import (
     build_lightroom_plugin_validation_report,
+    build_lightroom_runtime_attestation_template,
+    build_lightroom_runtime_validation_report,
     install_lightroom_plugin,
+    load_lightroom_runtime_attestation,
+    normalize_lightroom_runtime_platform,
     uninstall_lightroom_plugin,
     validate_lightroom_plugin_bundle,
     write_lightroom_plugin_validation_report,
+    write_lightroom_runtime_attestation_template,
+    write_lightroom_runtime_validation_report,
 )
 from post_relay.meta_graph import (
     AccountDiscoveryResult,
@@ -210,6 +259,7 @@ from post_relay.publishing import (
     DraftNotFound as PublishDraftNotFound,
     DraftNotReadyForImagePublish,
     PublishValidationError,
+    ReelPublishValidationAuditReport,
     UnsupportedPublishDraft,
     execute_carousel_publish_validation,
     execute_reel_publish_validation,
@@ -218,6 +268,7 @@ from post_relay.publishing import (
     prepare_reel_publish_validation,
     prepare_single_image_publish_validation,
     resolve_staged_r2_publish_image_urls,
+    write_reel_publish_validation_audit_report,
     write_reel_publish_validation_report,
 )
 from post_relay.opportunity_checks import execute_opportunity_checks, plan_opportunity_checks
@@ -313,6 +364,8 @@ from post_relay.setup_wizard import render_setup_wizard_result, run_setup_wizard
 from post_relay.terminal_images import render_inline_file_paths
 from post_relay.tunnel_staging import (
     ActiveTunnelSessionError,
+    TunnelSmokeAuditReport,
+    TunnelSmokeFetchError,
     TunnelSessionNotFound,
     TunnelStartError,
     execute_due_scheduled_publish_from_tunnel,
@@ -323,6 +376,7 @@ from post_relay.tunnel_staging import (
     start_tunnel_session,
     stop_tunnel_session,
     tunnel_status_text,
+    write_tunnel_smoke_audit_report,
     write_tunnel_smoke_report,
 )
 from post_relay.user_goals import (
@@ -333,15 +387,18 @@ from post_relay.user_goals import (
     upsert_active_user_goal,
 )
 from post_relay.vision import (
+    benchmark_vision_index_audit,
     benchmark_vision_index,
     build_candidate_near_duplicate_report,
     build_vision_status,
     index_vision_features,
     prepare_vision_model_assets,
     render_candidate_near_duplicate_report,
+    render_vision_benchmark_audit_report,
     render_vision_benchmark_report,
     render_vision_setup_result,
     render_vision_status,
+    write_vision_benchmark_audit_report,
     write_vision_benchmark_report,
 )
 from post_relay.web_review import start_web_review_server, stop_web_review_server, web_review_status
@@ -523,7 +580,7 @@ def auto_enable(
         settings = load_caption_generator_settings(env_file)
         if not settings.api_key:
             raise typer.BadParameter(
-                "POST_RELAY_ANTHROPIC_API_KEY is required before enabling autonomous mode.",
+                "POST_RELAY_ANTHROPIC_API_KEY, ANTHROPIC_API_KEY, POST_RELAY_ANTHROPIC_AUTH_TOKEN, or ANTHROPIC_AUTH_TOKEN is required before enabling autonomous mode.",
                 param_hint="--env-file",
             )
     connection = connect_db(db)
@@ -924,6 +981,39 @@ def tunnel_smoke(
         typer.echo(f"Smoke JSON written to {artifact_path.as_posix()}")
 
 
+@tunnel_app.command("smoke-audit")
+def tunnel_smoke_audit(
+    draft_id: int = typer.Option(..., "--post-id", "--draft-id", help="Post id to bind and fetch through the tunnel."),
+    db: Path = typer.Option(DEFAULT_DB_PATH, "--db", help="SQLite database path used for the tunnel session."),
+    port: Optional[int] = typer.Option(None, "--port", help="Optional localhost port for the media server."),
+    provider: Optional[str] = typer.Option(None, "--provider", help="Optional tunnel provider override: cloudflared or ngrok."),
+    json_out: Optional[Path] = typer.Option(None, "--json-out", help="Optional JSON artifact path for smoke audit evidence."),
+) -> None:
+    """Audit PRD 6 tunnel smoke prerequisites and emit a structured PASS/FAIL artifact."""
+    connection = connect_db(db)
+    initialize_db(connection)
+    report: TunnelSmokeAuditReport
+    try:
+        smoke_report = run_tunnel_smoke_for_draft(
+            connection,
+            draft_id,
+            db_path=db,
+            provider=provider,
+            requested_port=port,
+        )
+        report = TunnelSmokeAuditReport(draft_id=draft_id, smoke_report=smoke_report, failures=())
+    except TunnelSmokeFetchError as error:
+        report = TunnelSmokeAuditReport(draft_id=draft_id, smoke_report=error.smoke_report, failures=(str(error),))
+    except (TunnelStartError, ActiveTunnelSessionError, TunnelSessionNotFound, PublishDraftNotFound, URLError) as error:
+        report = TunnelSmokeAuditReport(draft_id=draft_id, smoke_report=None, failures=(str(error),))
+    typer.echo(report.to_text())
+    if json_out is not None:
+        artifact_path = write_tunnel_smoke_audit_report(report, json_out)
+        typer.echo(f"Smoke audit JSON written to {artifact_path.as_posix()}")
+    if report.ac6_1_status != "PASS":
+        raise typer.Exit(code=2)
+
+
 @destinations_app.command("test")
 def destinations_test(
     destinations: list[str] = typer.Option(
@@ -1132,6 +1222,56 @@ def lightroom_validate_plugin(
         raise typer.Exit(code=2)
 
 
+@lightroom_app.command("runtime-audit")
+def lightroom_runtime_audit(
+    platform: str = typer.Option(..., "--platform", help="Target Lightroom runtime platform: macos or windows."),
+    modules_dir: Optional[Path] = typer.Option(None, "--modules-dir", help="Optional Lightroom Modules directory override."),
+    attestation_file: Optional[Path] = typer.Option(None, "--attestation-file", help="Optional JSON attestation file from manual Lightroom runtime validation."),
+    json_out: Optional[Path] = typer.Option(None, "--json-out", help="Optional JSON artifact path for Lightroom runtime evidence."),
+) -> None:
+    """Audit Lightroom runtime validation for macOS or Windows without mutating the plugin install."""
+    try:
+        normalized_platform = normalize_lightroom_runtime_platform(platform)
+    except ValueError as error:
+        raise typer.BadParameter(str(error)) from error
+    attestation_payload = None
+    if attestation_file is not None:
+        try:
+            attestation_payload = load_lightroom_runtime_attestation(attestation_file)
+        except ValueError as error:
+            raise typer.BadParameter(str(error)) from error
+    report = build_lightroom_runtime_validation_report(
+        platform=normalized_platform,
+        modules_dir=modules_dir,
+        attestation_payload=attestation_payload,
+        attestation_source_path=attestation_file,
+    )
+    typer.echo(report.to_text())
+    if json_out is not None:
+        artifact_path = write_lightroom_runtime_validation_report(report, json_out)
+        typer.echo(f"Lightroom runtime JSON written to {artifact_path.as_posix()}")
+    if not report.ok:
+        raise typer.Exit(code=2)
+
+
+@lightroom_app.command("runtime-attestation-template")
+def lightroom_runtime_attestation_template(
+    platform: str = typer.Option(..., "--platform", help="Target runtime attestation platform: macos or windows."),
+    modules_dir: Optional[Path] = typer.Option(None, "--modules-dir", help="Optional Lightroom Modules directory override."),
+    output: Optional[Path] = typer.Option(None, "--output", help="Optional output file for the attestation template JSON."),
+) -> None:
+    """Generate a JSON template for manual Lightroom runtime attestation capture."""
+    try:
+        template = build_lightroom_runtime_attestation_template(platform=platform, modules_dir=modules_dir)
+    except ValueError as error:
+        raise typer.BadParameter(str(error)) from error
+    if output is None:
+        typer.echo(json.dumps(template, indent=2))
+        return
+    written = write_lightroom_runtime_attestation_template(template, output)
+    typer.echo(f"Lightroom runtime attestation template written to {written.as_posix()}")
+
+
 @lightroom_app.command("uninstall-plugin")
 def lightroom_uninstall_plugin(
     modules_dir: Optional[Path] = typer.Option(None, "--modules-dir", help="Optional Lightroom Modules directory override."),
@@ -1225,6 +1365,25 @@ def hosted_doctor(
     typer.echo(render_hosted_service_health_report(report))
 
 
+@hosted_app.command("meta-kms-audit")
+def hosted_meta_kms_audit(
+    env_file: Optional[Path] = typer.Option(Path(".env"), "--env-file", help="Private .env file path."),
+    json_out: Optional[Path] = typer.Option(None, "--json-out", help="Optional JSON artifact path for PRD 11 KMS evidence."),
+) -> None:
+    """Audit the hosted Meta token KMS/rotation foundation and optionally write a structured artifact."""
+    try:
+        settings = load_hosted_runtime_settings(env_file=env_file)
+        report = build_hosted_meta_kms_audit_report(settings)
+    except HostedApiError as error:
+        report = build_hosted_meta_kms_audit_error_report(failure=str(error))
+    typer.echo(render_hosted_meta_kms_audit_report(report))
+    if json_out is not None:
+        artifact_path = write_hosted_meta_kms_audit_report(report, json_out)
+        typer.echo(f"Hosted Meta KMS audit JSON written to {artifact_path.as_posix()}")
+    if report.ac11_2_status != "PASS":
+        raise typer.Exit(code=2)
+
+
 @hosted_app.command("bootstrap")
 def hosted_bootstrap(
     env_file: Optional[Path] = typer.Option(Path(".env"), "--env-file", help="Private .env file path."),
@@ -1233,6 +1392,280 @@ def hosted_bootstrap(
     settings = load_hosted_runtime_settings(env_file=env_file)
     report = bootstrap_hosted_runtime_from_settings(settings)
     typer.echo(render_hosted_runtime_bootstrap_report(report))
+
+
+@hosted_app.command("import-health-observations")
+def hosted_import_health_observations(
+    input_file: Path = typer.Option(..., "--input-file", help="JSON array or JSONL file of hosted health observations to import."),
+    db: Path = typer.Option(Path("data/hosted.sqlite"), "--db", help="Hosted runtime database path."),
+) -> None:
+    """Import real hosted health observations from an external monitor export into the hosted runtime DB."""
+    try:
+        observations = _load_hosted_health_observations_import(input_file)
+    except ValueError as error:
+        raise typer.BadParameter(str(error)) from error
+    connection = connect_hosted_runtime_db(db)
+    initialize_hosted_runtime_db(connection)
+    source_path = input_file.expanduser().resolve().as_posix()
+    source_sha256 = hashlib.sha256(input_file.read_bytes()).hexdigest()
+    _record_hosted_health_observations_import(
+        connection,
+        observations=observations,
+        source_path=source_path,
+        source_sha256=source_sha256,
+    )
+    connection.commit()
+    typer.echo(
+        f"Imported {len(observations)} hosted health observations into {Path(db).expanduser().as_posix()}."
+    )
+
+
+@hosted_app.command("discover-cloudwatch-health")
+def hosted_discover_cloudwatch_health(
+    all_enabled_regions: bool = typer.Option(
+        False,
+        "--all-enabled-regions",
+        help="Discover across every enabled AWS region in the current account instead of only explicit --region values or the default pair.",
+    ),
+    region: list[str] = typer.Option(
+        [],
+        "--region",
+        help="AWS region to scan for EC2-backed CloudWatch health candidates. Repeat for multiple regions.",
+    ),
+    keyword: Optional[str] = typer.Option(
+        None,
+        "--keyword",
+        help="Optional case-insensitive substring filter against EC2 instance id/name/tags.",
+    ),
+    namespace: str = typer.Option("AWS/EC2", "--namespace", help="CloudWatch metric namespace."),
+    metric_name: str = typer.Option("StatusCheckFailed", "--metric-name", help="CloudWatch metric name."),
+    window_days: int = typer.Option(30, "--window-days", min=1, help="CloudWatch lookback window in days."),
+    period_seconds: int = typer.Option(300, "--period-seconds", min=60, help="CloudWatch metric period in seconds."),
+    statistic: str = typer.Option("Maximum", "--statistic", help="CloudWatch statistic to query, e.g. Maximum or Average."),
+    fail_when_above: float = typer.Option(0.0, "--fail-when-above", help="Mark an observation as fail when the metric value is above this threshold."),
+    json_out: Optional[Path] = typer.Option(None, "--json-out", help="Optional JSON report path for discovered candidates."),
+) -> None:
+    """Discover EC2-backed CloudWatch health candidates and print ready-to-run PRD 11 SLO commands."""
+    try:
+        region_names = region or ["us-east-1", "us-west-2"]
+        if all_enabled_regions:
+            region_names = list(discover_enabled_aws_regions())
+            if not region_names:
+                raise HostedMonitoringError("No enabled AWS regions were discovered in the current account.")
+        report = discover_cloudwatch_health_candidates(
+            region_names=region_names,
+            keyword=keyword,
+            namespace=namespace,
+            metric_name=metric_name,
+            statistic=statistic,
+            period_seconds=period_seconds,
+            window_days=window_days,
+            fail_when_above=fail_when_above,
+        )
+    except HostedMonitoringError as error:
+        raise typer.BadParameter(str(error)) from error
+    typer.echo(render_cloudwatch_health_discovery_report(report))
+    if json_out is not None:
+        artifact_path = write_cloudwatch_health_discovery_report(report, json_out)
+        typer.echo(f"CloudWatch health discovery JSON written to {artifact_path.as_posix()}")
+    if report.candidate_count == 0:
+        raise typer.Exit(code=2)
+
+
+@hosted_app.command("monitor-source-template")
+def hosted_monitor_source_template(
+    discovery_file: Optional[Path] = typer.Option(
+        None,
+        "--discovery-file",
+        help="Optional discovery JSON from `hosted discover-cloudwatch-health` to embed candidate summaries.",
+    ),
+    output: Optional[Path] = typer.Option(
+        None,
+        "--output",
+        help="Optional output path for the hosted monitor-source attestation template JSON.",
+    ),
+) -> None:
+    """Generate a JSON template for PRD 11 hosted monitor-source ownership attestation."""
+    discovery_payload = None
+    if discovery_file is not None:
+        try:
+            discovery_payload = json.loads(discovery_file.expanduser().read_text(encoding="utf-8"))
+        except FileNotFoundError as error:
+            raise typer.BadParameter(f"Discovery file not found: {discovery_file}") from error
+        except json.JSONDecodeError as error:
+            raise typer.BadParameter(f"Discovery file is not valid JSON: {discovery_file}") from error
+    template = build_cloudwatch_monitor_source_template(discovery_payload=discovery_payload)
+    if output is None:
+        typer.echo(json.dumps(template, indent=2))
+        return
+    written = write_cloudwatch_monitor_source_template(template, output)
+    typer.echo(f"Hosted monitor source template written to {written.as_posix()}")
+
+
+@hosted_app.command("export-cloudwatch-health")
+def hosted_export_cloudwatch_health(
+    namespace: str = typer.Option(..., "--namespace", help="CloudWatch metric namespace, e.g. AWS/EC2."),
+    metric_name: str = typer.Option(..., "--metric-name", help="CloudWatch metric name, e.g. StatusCheckFailed."),
+    dimension: list[str] = typer.Option(
+        ...,
+        "--dimension",
+        help="CloudWatch metric dimension as KEY=VALUE or Name=KEY,Value=VALUE. Repeat for multiple dimensions.",
+    ),
+    output_file: Path = typer.Option(..., "--output-file", help="JSON file path to write importable health observations."),
+    region: Optional[str] = typer.Option(None, "--region", help="Optional AWS region override."),
+    window_days: int = typer.Option(30, "--window-days", min=1, help="CloudWatch lookback window in days."),
+    period_seconds: int = typer.Option(300, "--period-seconds", min=60, help="CloudWatch metric period in seconds."),
+    statistic: str = typer.Option("Maximum", "--statistic", help="CloudWatch statistic to query, e.g. Maximum or Average."),
+    fail_when_above: float = typer.Option(0.0, "--fail-when-above", help="Mark an observation as fail when the metric value is above this threshold."),
+    latency_ms: int = typer.Option(0, "--latency-ms", min=0, help="Latency value to attach to each exported observation when the metric does not carry latency."),
+    detail_prefix: Optional[str] = typer.Option(None, "--detail-prefix", help="Optional prefix text for each exported observation detail."),
+) -> None:
+    """Export real CloudWatch metric history into the hosted health-observation JSON import format."""
+    try:
+        dimensions = parse_cloudwatch_dimensions(dimension)
+        report = build_cloudwatch_health_export(
+            namespace=namespace,
+            metric_name=metric_name,
+            dimensions=dimensions,
+            region_name=region,
+            window_days=window_days,
+            period_seconds=period_seconds,
+            statistic=statistic,
+            fail_when_above=fail_when_above,
+            latency_ms=latency_ms,
+            detail_prefix=detail_prefix,
+        )
+    except HostedMonitoringError as error:
+        raise typer.BadParameter(str(error)) from error
+    typer.echo(render_cloudwatch_health_export_report(report))
+    artifact_path = write_cloudwatch_health_observations(report, output_file)
+    typer.echo(f"CloudWatch health observations JSON written to {artifact_path.as_posix()}")
+
+
+@hosted_app.command("cloudwatch-slo-audit")
+def hosted_cloudwatch_slo_audit(
+    namespace: str = typer.Option(..., "--namespace", help="CloudWatch metric namespace, e.g. AWS/EC2."),
+    metric_name: str = typer.Option(..., "--metric-name", help="CloudWatch metric name, e.g. StatusCheckFailed."),
+    dimension: list[str] = typer.Option(
+        ...,
+        "--dimension",
+        help="CloudWatch metric dimension as KEY=VALUE or Name=KEY,Value=VALUE. Repeat for multiple dimensions.",
+    ),
+    output_file: Path = typer.Option(..., "--output-file", help="JSON file path to write importable health observations."),
+    db: Path = typer.Option(Path("data/hosted.sqlite"), "--db", help="Hosted runtime database path."),
+    region: Optional[str] = typer.Option(None, "--region", help="Optional AWS region override."),
+    window_days: int = typer.Option(30, "--window-days", min=1, help="CloudWatch lookback window in days."),
+    period_seconds: int = typer.Option(300, "--period-seconds", min=60, help="CloudWatch metric period in seconds."),
+    statistic: str = typer.Option("Maximum", "--statistic", help="CloudWatch statistic to query, e.g. Maximum or Average."),
+    fail_when_above: float = typer.Option(0.0, "--fail-when-above", help="Mark an observation as fail when the metric value is above this threshold."),
+    latency_ms: int = typer.Option(0, "--latency-ms", min=0, help="Latency value to attach to each exported observation when the metric does not carry latency."),
+    detail_prefix: Optional[str] = typer.Option(None, "--detail-prefix", help="Optional prefix text for each exported observation detail."),
+    json_out: Optional[Path] = typer.Option(None, "--json-out", help="Optional JSON artifact path for PRD 11 uptime evidence."),
+) -> None:
+    """Export CloudWatch health datapoints, import them into the hosted DB, and run the SLO audit."""
+    try:
+        dimensions = parse_cloudwatch_dimensions(dimension)
+        export_report = build_cloudwatch_health_export(
+            namespace=namespace,
+            metric_name=metric_name,
+            dimensions=dimensions,
+            region_name=region,
+            window_days=window_days,
+            period_seconds=period_seconds,
+            statistic=statistic,
+            fail_when_above=fail_when_above,
+            latency_ms=latency_ms,
+            detail_prefix=detail_prefix,
+        )
+    except HostedMonitoringError as error:
+        raise typer.BadParameter(str(error)) from error
+    typer.echo(render_cloudwatch_health_export_report(export_report))
+    artifact_path = write_cloudwatch_health_observations(export_report, output_file)
+    typer.echo(f"CloudWatch health observations JSON written to {artifact_path.as_posix()}")
+
+    connection = connect_hosted_runtime_db(db)
+    initialize_hosted_runtime_db(connection)
+    source_sha256 = hashlib.sha256(artifact_path.read_bytes()).hexdigest()
+    _record_hosted_health_observations_import(
+        connection,
+        observations=list(export_report.observations),
+        source_path=artifact_path.expanduser().resolve().as_posix(),
+        source_sha256=source_sha256,
+    )
+    connection.commit()
+    typer.echo(
+        f"Imported {len(export_report.observations)} hosted health observations into {Path(db).expanduser().as_posix()}."
+    )
+    report = build_hosted_slo_audit_report(db_path=db, window_days=window_days)
+    typer.echo(render_hosted_slo_audit_report(report))
+    if json_out is not None:
+        audit_path = write_hosted_slo_audit_report(report, json_out)
+        typer.echo(f"Hosted SLO audit JSON written to {audit_path.as_posix()}")
+    if report.ac11_5_status != "PASS":
+        raise typer.Exit(code=2)
+
+
+@hosted_app.command("slo-audit")
+def hosted_slo_audit(
+    db: Path = typer.Option(Path("data/hosted.sqlite"), "--db", help="Hosted runtime database path."),
+    window_days: int = typer.Option(30, "--window-days", min=1, help="Availability evidence window in days."),
+    json_out: Optional[Path] = typer.Option(None, "--json-out", help="Optional JSON artifact path for PRD 11 uptime evidence."),
+) -> None:
+    """Audit hosted uptime/SLO observations and optionally write a structured artifact."""
+    report = build_hosted_slo_audit_report(db_path=db, window_days=window_days)
+    typer.echo(render_hosted_slo_audit_report(report))
+    if json_out is not None:
+        artifact_path = write_hosted_slo_audit_report(report, json_out)
+        typer.echo(f"Hosted SLO audit JSON written to {artifact_path.as_posix()}")
+    if report.ac11_5_status != "PASS":
+        raise typer.Exit(code=2)
+
+
+@hosted_app.command("tenant-isolation-audit")
+def hosted_tenant_isolation_audit(
+    env_file: Optional[Path] = typer.Option(Path(".env"), "--env-file", help="Private .env file path."),
+    attestation_file: Optional[Path] = typer.Option(None, "--attestation-file", help="Optional external pen-test attestation file to include in the audit."),
+    json_out: Optional[Path] = typer.Option(None, "--json-out", help="Optional JSON artifact path for PRD 11 tenant-isolation evidence."),
+) -> None:
+    """Audit hosted tenant isolation locally and combine it with optional external pen-test attestation."""
+    extra_failures: list[str] = []
+    attestation_text: Optional[str] = None
+    if attestation_file is not None:
+        try:
+            attestation_text = attestation_file.read_text(encoding="utf-8")
+        except OSError as error:
+            extra_failures.append(f"Attestation file could not be read: {error}")
+    try:
+        settings = load_hosted_runtime_settings(env_file=env_file)
+        report = build_hosted_tenant_isolation_audit_report(
+            settings,
+            external_attestation_text=attestation_text,
+            external_attestation_source_path=attestation_file,
+            extra_failures=tuple(extra_failures),
+        )
+    except HostedApiError as error:
+        report = build_hosted_tenant_isolation_audit_error_report(failure=str(error))
+    typer.echo(render_hosted_tenant_isolation_audit_report(report))
+    if json_out is not None:
+        artifact_path = write_hosted_tenant_isolation_audit_report(report, json_out)
+        typer.echo(f"Hosted tenant isolation audit JSON written to {artifact_path.as_posix()}")
+    if report.ac11_3_status != "PASS":
+        raise typer.Exit(code=2)
+
+
+@hosted_app.command("tenant-attestation-template")
+def hosted_tenant_attestation_template(
+    env_file: Optional[Path] = typer.Option(Path(".env"), "--env-file", help="Private .env file path."),
+    output: Optional[Path] = typer.Option(None, "--output", help="Optional output path for the external tenant-attestation template."),
+) -> None:
+    """Generate a text template for external PRD 11 tenant-isolation attestation capture."""
+    settings = load_hosted_runtime_settings(env_file=env_file)
+    template = build_hosted_tenant_attestation_template(db_path=settings.db_path)
+    if output is None:
+        typer.echo(template)
+        return
+    written = write_hosted_tenant_attestation_template(template, output)
+    typer.echo(f"Hosted tenant attestation template written to {written.as_posix()}")
 
 
 @hosted_app.command("deployment-check")
@@ -1386,6 +1819,34 @@ def vision_benchmark(
     if json_out is not None:
         artifact_path = write_vision_benchmark_report(report, json_out)
         typer.echo(f"Benchmark JSON written to {artifact_path.as_posix()}")
+
+
+@vision_app.command("benchmark-audit")
+def vision_benchmark_audit(
+    model: str = typer.Option("basic_local_v1", "--model", help="Vision model identifier to benchmark."),
+    sample_size: int = typer.Option(1000, "--sample-size", min=1, help="Number of photos to benchmark when prerequisites are satisfied."),
+    config_path: Path = typer.Option(Path("config/photo_sources.yaml"), "--config", help="Optional config path for vision cache defaults."),
+    json_out: Optional[Path] = typer.Option(None, "--json-out", help="Optional JSON artifact path for benchmark audit evidence."),
+    db: Path = typer.Option(DEFAULT_DB_PATH, "--db", help="SQLite database path."),
+) -> None:
+    """Audit PRD 5 benchmark prerequisites and emit a structured PASS/FAIL artifact."""
+    loaded_config = _load_config_or_default(config_path)
+    connection = connect_db(db)
+    initialize_db(connection)
+    report = benchmark_vision_index_audit(
+        connection,
+        model_id=model,
+        cache_dir=loaded_config.vision.model_cache_dir,
+        device=loaded_config.vision.device,
+        sample_size=sample_size,
+        near_dup_threshold=loaded_config.vision.near_dup_threshold,
+    )
+    typer.echo(render_vision_benchmark_audit_report(report))
+    if json_out is not None:
+        artifact_path = write_vision_benchmark_audit_report(report, json_out)
+        typer.echo(f"Benchmark audit JSON written to {artifact_path.as_posix()}")
+    if report.ac5_2_status != "PASS":
+        raise typer.Exit(code=2)
 
 
 @vision_app.command("index")
@@ -1620,7 +2081,9 @@ def analytics_follower_fetch(
             raise typer.Exit(code=1) from error
         instagram_account_id = config.instagram_account_id
     if not instagram_account_id:
-        typer.echo("Instagram account id is required via --instagram-account-id or POST_RELAY_INSTAGRAM_ACCOUNT_ID.")
+        typer.echo(
+            "Instagram account id is required via --instagram-account-id, POST_RELAY_INSTAGRAM_ACCOUNT_ID, or INSTAGRAM_ACCOUNT_ID."
+        )
         raise typer.Exit(code=1)
     plan = build_follower_growth_plan(instagram_account_id)
     if not execute:
@@ -1714,6 +2177,49 @@ def analytics_llm_benchmark_run(
         typer.echo(f"Benchmark JSON written to {artifact_path.as_posix()}")
 
 
+@analytics_app.command("llm-benchmark-audit")
+def analytics_llm_benchmark_audit(
+    draft_id: int = typer.Option(..., "--post-id", "--draft-id", help="Post id (legacy --draft-id alias)."),
+    repeats: int = typer.Option(3, "--repeats", min=1, help="Number of repeated generations to run for one prompt when prerequisites are satisfied."),
+    location_text: Optional[str] = typer.Option(None, "--location", help="Confirmed location/place text."),
+    story_angle: Optional[str] = typer.Option(None, "--story-angle", help="Story or memory to center."),
+    mood: Optional[str] = typer.Option(None, "--mood", help="Caption tone or mood."),
+    audience_hook: Optional[str] = typer.Option(None, "--audience-hook", help="First-line audience hook."),
+    include: Optional[str] = typer.Option(None, "--include", help="Details to include."),
+    avoid: Optional[str] = typer.Option(None, "--avoid", help="Things to avoid."),
+    model: Optional[str] = typer.Option(None, "--model", help="Model alias or exact model id."),
+    style: Optional[str] = typer.Option(None, "--style", help="Optional style override for LLM captions."),
+    max_chars: int = typer.Option(300, "--max-chars", help="Maximum characters per generated caption."),
+    env_file: Optional[Path] = typer.Option(Path(".env"), "--env-file", help="Private .env file path for LLM configuration."),
+    json_out: Optional[Path] = typer.Option(None, "--json-out", help="Optional JSON artifact path for benchmark audit evidence."),
+    db: Path = typer.Option(DEFAULT_DB_PATH, "--db", help="SQLite database path."),
+) -> None:
+    """Audit PRD 1 benchmark prerequisites and emit a structured PASS/FAIL artifact."""
+    connection = connect_db(db)
+    initialize_db(connection)
+    report = run_caption_generation_benchmark_audit(
+        connection,
+        draft_id,
+        repeats=repeats,
+        location_text=location_text,
+        story_angle=story_angle,
+        mood=mood,
+        audience_hook=audience_hook,
+        include=include,
+        avoid=avoid,
+        model=model,
+        style_override=style,
+        max_chars=max_chars,
+        env_file=env_file,
+    )
+    typer.echo(render_caption_generation_audit_report(report))
+    if json_out is not None:
+        artifact_path = write_caption_generation_audit_report(report, json_out)
+        typer.echo(f"Benchmark audit JSON written to {artifact_path.as_posix()}")
+    if report.ac1_status != "PASS" or report.ac2_status != "PASS":
+        raise typer.Exit(code=2)
+
+
 @acceptance_app.command("evidence-status")
 def acceptance_evidence_status(
     artifact_root: Path = typer.Option(Path("artifacts"), "--artifact-root", help="Root directory containing captured acceptance evidence artifacts."),
@@ -1739,6 +2245,88 @@ def acceptance_bootstrap_local(
     """Create non-secret local files and directories needed before capturing live/external evidence."""
     report = bootstrap_acceptance_local_prerequisites(project_root)
     typer.echo(render_acceptance_bootstrap_report(report))
+
+
+@acceptance_app.command("seed-local-evidence")
+def acceptance_seed_local_evidence(
+    project_root: Path = typer.Option(Path("."), "--project-root", help="Project root where deterministic local evidence fixtures should be created."),
+    photo_count: int = typer.Option(1000, "--photo-count", min=1, help="Number of seeded local images to create for PRD 5 benchmarking."),
+    image_size_px: int = typer.Option(96, "--image-size-px", min=32, help="Square pixel size for each seeded local image."),
+    reel_duration_seconds: int = typer.Option(4, "--reel-duration-seconds", min=3, help="Duration for the seeded local reel fixture."),
+    ffmpeg_path: str = typer.Option("ffmpeg", "--ffmpeg-path", help="ffmpeg binary used to render the seeded reel fixture."),
+) -> None:
+    """Create deterministic local fixture media, candidate groups, and drafts for PRD 1/5/6/8 evidence capture."""
+    report = seed_acceptance_local_evidence(
+        project_root,
+        photo_count=photo_count,
+        image_size_px=image_size_px,
+        reel_duration_seconds=reel_duration_seconds,
+        ffmpeg_path=ffmpeg_path,
+    )
+    typer.echo(render_acceptance_seed_report(report))
+
+
+@acceptance_app.command("prepare-external-evidence")
+def acceptance_prepare_external_evidence(
+    project_root: Path = typer.Option(Path("."), "--project-root", help="Project root where external-evidence templates should be prepared."),
+    artifact_root: Path = typer.Option(Path("artifacts"), "--artifact-root", help="Artifact directory where template files should be written."),
+    env_file: Optional[Path] = typer.Option(Path(".env"), "--env-file", help="Private .env file path used for hosted attestation context."),
+) -> None:
+    """Write template artifacts for the remaining external/manual PRD evidence gaps."""
+    resolved_project_root = project_root.expanduser()
+    resolved_artifact_root = artifact_root.expanduser()
+    if not resolved_artifact_root.is_absolute():
+        resolved_artifact_root = resolved_project_root / resolved_artifact_root
+    resolved_env_file = None if env_file is None else env_file.expanduser()
+    if resolved_env_file is not None and not resolved_env_file.is_absolute():
+        resolved_env_file = resolved_project_root / resolved_env_file
+
+    settings = load_hosted_runtime_settings(env_file=resolved_env_file)
+    tenant_template_path = write_hosted_tenant_attestation_template(
+        build_hosted_tenant_attestation_template(db_path=settings.db_path),
+        resolved_artifact_root / "tenant-pen-test-template.md",
+    )
+    macos_template_path = write_lightroom_runtime_attestation_template(
+        build_lightroom_runtime_attestation_template(platform="macos"),
+        resolved_artifact_root / "lightroom-attestation-macos.json",
+    )
+    windows_template_path = write_lightroom_runtime_attestation_template(
+        build_lightroom_runtime_attestation_template(platform="windows"),
+        resolved_artifact_root / "lightroom-attestation-windows.json",
+    )
+    discovery_artifact_path = resolved_artifact_root / "cloudwatch-health-discovery.json"
+    discovery_payload = None
+    if discovery_artifact_path.is_file():
+        with suppress(json.JSONDecodeError):
+            discovery_payload = json.loads(discovery_artifact_path.read_text(encoding="utf-8"))
+    monitor_source_template_path = write_cloudwatch_monitor_source_template(
+        build_cloudwatch_monitor_source_template(discovery_payload=discovery_payload),
+        resolved_artifact_root / "hosted-monitor-source.json",
+    )
+    monitor_template_path = resolved_artifact_root / "monitor-export.template.json"
+    monitor_template_path.parent.mkdir(parents=True, exist_ok=True)
+    monitor_template_path.write_text(
+        json.dumps(
+            [
+                {
+                    "status": "ok",
+                    "detail": "REPLACE_WITH_REAL_MONITOR_DETAIL",
+                    "latency_ms": "<integer-ms>",
+                    "checked_at": "YYYY-MM-DDTHH:MM:SS+00:00",
+                }
+            ],
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    typer.echo("Prepared external evidence templates")
+    typer.echo(f"tenant_attestation: {tenant_template_path.as_posix()}")
+    typer.echo(f"lightroom_macos_attestation: {macos_template_path.as_posix()}")
+    typer.echo(f"lightroom_windows_attestation: {windows_template_path.as_posix()}")
+    typer.echo(f"monitor_source_template: {monitor_source_template_path.as_posix()}")
+    typer.echo(f"monitor_export_template: {monitor_template_path.as_posix()}")
 
 
 @acceptance_app.command("next-steps")
@@ -2127,75 +2715,189 @@ def meta_validate_reel_publish(
     """Validate a controlled reel publish after explicit publish approval."""
     connection = connect_db(db)
     initialize_db(connection)
+    ephemeral_tunnel_started = _ensure_ephemeral_tunnel_session(from_tunnel=from_tunnel, db_path=db)
     try:
-        resolved_video_url = _resolve_single_publish_image_url(
-            connection,
-            draft_id,
-            image_url=video_url,
-            from_tunnel=from_tunnel,
-            from_staged_r2=from_staged_r2,
-            db_path=db,
-            config_path=config_path,
-        )
-    except (PublishDraftNotFound, UnsupportedPublishDraft, R2StagingConfigError, TunnelSessionNotFound) as error:
-        raise typer.BadParameter(str(error), param_hint="--video-url/--from-tunnel/--from-staged-r2") from error
-    source_mode = "explicit_url"
-    if from_tunnel:
-        source_mode = "tunnel"
-    elif from_staged_r2:
-        source_mode = "staged_r2"
-    validation_run_id = f"reel-validate-{draft_id}-{secrets.token_hex(4)}"
-    generated_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
-    if dry_run or not execute:
         try:
-            result = prepare_reel_publish_validation(connection, draft_id, video_url=resolved_video_url)
+            resolved_video_url = _resolve_single_publish_image_url(
+                connection,
+                draft_id,
+                image_url=video_url,
+                from_tunnel=from_tunnel,
+                from_staged_r2=from_staged_r2,
+                db_path=db,
+                config_path=config_path,
+            )
+        except (PublishDraftNotFound, UnsupportedPublishDraft, R2StagingConfigError, TunnelSessionNotFound) as error:
+            raise typer.BadParameter(str(error), param_hint="--video-url/--from-tunnel/--from-staged-r2") from error
+        source_mode = "explicit_url"
+        if from_tunnel:
+            source_mode = "tunnel"
+        elif from_staged_r2:
+            source_mode = "staged_r2"
+        validation_run_id = f"reel-validate-{draft_id}-{secrets.token_hex(4)}"
+        generated_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        if dry_run or not execute:
+            try:
+                result = prepare_reel_publish_validation(connection, draft_id, video_url=resolved_video_url)
+            except (PublishDraftNotFound, DraftNotReadyForImagePublish, UnsupportedPublishDraft) as error:
+                raise typer.BadParameter(str(error), param_hint="--post-id") from error
+            result = replace(
+                result,
+                validation_run_id=validation_run_id,
+                source_mode=source_mode,
+                meta_called=False,
+                generated_at=generated_at,
+            )
+            typer.echo(result.to_text())
+            typer.echo("No Meta publishing endpoints were called.")
+            if json_out is not None:
+                artifact_path = write_reel_publish_validation_report(result, json_out)
+                typer.echo(f"Reel validation JSON written to {artifact_path.as_posix()}")
+            return
+
+        try:
+            config = load_meta_graph_config(env_file=env_file)
+        except MetaGraphConfigError as error:
+            raise typer.BadParameter(str(error), param_hint="--env-file") from error
+
+        try:
+            result = execute_reel_publish_validation(
+                connection,
+                draft_id,
+                video_url=resolved_video_url,
+                client=MetaGraphClient(config),
+                now=now,
+                publish_now=publish_now,
+                polling_interval_seconds=5,
+                polling_max_seconds=300,
+            )
         except (PublishDraftNotFound, DraftNotReadyForImagePublish, UnsupportedPublishDraft) as error:
             raise typer.BadParameter(str(error), param_hint="--post-id") from error
+        except PublishValidationError as error:
+            raise typer.BadParameter(str(error), param_hint="--env-file") from error
         result = replace(
             result,
             validation_run_id=validation_run_id,
             source_mode=source_mode,
-            meta_called=False,
+            meta_called=True,
             generated_at=generated_at,
         )
         typer.echo(result.to_text())
-        typer.echo("No Meta publishing endpoints were called.")
         if json_out is not None:
             artifact_path = write_reel_publish_validation_report(result, json_out)
             typer.echo(f"Reel validation JSON written to {artifact_path.as_posix()}")
-        return
+    finally:
+        _cleanup_ephemeral_tunnel_session(started=ephemeral_tunnel_started, db_path=db)
 
-    try:
-        config = load_meta_graph_config(env_file=env_file)
-    except MetaGraphConfigError as error:
-        raise typer.BadParameter(str(error), param_hint="--env-file") from error
 
+@meta_app.command("reel-publish-audit")
+def meta_reel_publish_audit(
+    draft_id: int = typer.Option(..., "--post-id", "--draft-id", help="Ready-to-publish reel post id (legacy --draft-id alias)."),
+    video_url: Optional[str] = typer.Option(None, "--video-url", help="Public HTTPS video URL for Meta reel container creation."),
+    from_tunnel: bool = typer.Option(False, "--from-tunnel", help="Resolve the publish video URL from the active tunnel session."),
+    from_staged_r2: bool = typer.Option(False, "--from-staged-r2", help="Resolve the publish video URL from uploaded R2 staged media records."),
+    config_path: Path = typer.Option(Path("config/photo_sources.yaml"), "--config", help="Photo source and R2 staging config path."),
+    json_out: Optional[Path] = typer.Option(None, "--json-out", help="Optional JSON artifact path for reel publish audit evidence."),
+    db: Path = typer.Option(DEFAULT_DB_PATH, "--db", help="SQLite database path."),
+    env_file: Optional[Path] = typer.Option(Path(".env"), "--env-file", help="Private .env file path."),
+    now: Optional[str] = typer.Option(None, "--now", help="Override current time for deterministic schedule enforcement checks."),
+    publish_now: bool = typer.Option(False, "--publish-now", help="Explicitly bypass scheduled_for and publish immediately; use only with active-session authorization."),
+) -> None:
+    """Audit PRD 8 reel publish prerequisites and emit a structured PASS/FAIL artifact."""
+    connection = connect_db(db)
+    initialize_db(connection)
+    failures: list[str] = []
     try:
-        result = execute_reel_publish_validation(
-            connection,
-            draft_id,
-            video_url=resolved_video_url,
-            client=MetaGraphClient(config),
-            now=now,
-            publish_now=publish_now,
-            polling_interval_seconds=5,
-            polling_max_seconds=300,
+        ephemeral_tunnel_started = _ensure_ephemeral_tunnel_session(from_tunnel=from_tunnel, db_path=db)
+    except TunnelStartError as error:
+        ephemeral_tunnel_started = False
+        failures.append(str(error))
+    try:
+        source_mode = "explicit_url"
+        if from_tunnel:
+            source_mode = "tunnel"
+        elif from_staged_r2:
+            source_mode = "staged_r2"
+        validation_run_id = f"reel-validate-{draft_id}-{secrets.token_hex(4)}"
+        generated_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        resolved_video_url: Optional[str] = None
+        planned_result = None
+        config = None
+
+        try:
+            resolved_video_url = _resolve_single_publish_image_url(
+                connection,
+                draft_id,
+                image_url=video_url,
+                from_tunnel=from_tunnel,
+                from_staged_r2=from_staged_r2,
+                db_path=db,
+                config_path=config_path,
+            )
+        except (PublishDraftNotFound, UnsupportedPublishDraft, R2StagingConfigError, TunnelSessionNotFound) as error:
+            failures.append(str(error))
+
+        try:
+            config = load_meta_graph_config(env_file=env_file)
+        except MetaGraphConfigError as error:
+            failures.append(str(error))
+
+        if resolved_video_url is not None:
+            try:
+                planned_result = prepare_reel_publish_validation(connection, draft_id, video_url=resolved_video_url)
+                planned_result = replace(
+                    planned_result,
+                    validation_run_id=validation_run_id,
+                    source_mode=source_mode,
+                    meta_called=False,
+                    generated_at=generated_at,
+                )
+            except (PublishDraftNotFound, DraftNotReadyForImagePublish, UnsupportedPublishDraft) as error:
+                failures.append(str(error))
+
+        result = planned_result
+        if not failures and config is not None and resolved_video_url is not None:
+            try:
+                result = execute_reel_publish_validation(
+                    connection,
+                    draft_id,
+                    video_url=resolved_video_url,
+                    client=MetaGraphClient(config),
+                    now=now,
+                    publish_now=publish_now,
+                    polling_interval_seconds=5,
+                    polling_max_seconds=300,
+                )
+                result = replace(
+                    result,
+                    validation_run_id=validation_run_id,
+                    source_mode=source_mode,
+                    meta_called=True,
+                    generated_at=generated_at,
+                )
+            except (PublishDraftNotFound, DraftNotReadyForImagePublish, UnsupportedPublishDraft, PublishValidationError) as error:
+                failures.append(str(error))
+                if planned_result is not None:
+                    result = replace(
+                        planned_result,
+                        status="execution_failed",
+                        meta_called=True,
+                        status_message=str(error),
+                    )
+
+        audit_report = ReelPublishValidationAuditReport(
+            draft_id=draft_id,
+            validation_result=result,
+            failures=tuple(failures),
         )
-    except (PublishDraftNotFound, DraftNotReadyForImagePublish, UnsupportedPublishDraft) as error:
-        raise typer.BadParameter(str(error), param_hint="--post-id") from error
-    except PublishValidationError as error:
-        raise typer.BadParameter(str(error), param_hint="--env-file") from error
-    result = replace(
-        result,
-        validation_run_id=validation_run_id,
-        source_mode=source_mode,
-        meta_called=True,
-        generated_at=generated_at,
-    )
-    typer.echo(result.to_text())
-    if json_out is not None:
-        artifact_path = write_reel_publish_validation_report(result, json_out)
-        typer.echo(f"Reel validation JSON written to {artifact_path.as_posix()}")
+        typer.echo(audit_report.to_text())
+        if json_out is not None:
+            artifact_path = write_reel_publish_validation_audit_report(audit_report, json_out)
+            typer.echo(f"Reel audit JSON written to {artifact_path.as_posix()}")
+        if audit_report.ac8_3_status != "PASS":
+            raise typer.Exit(code=2)
+    finally:
+        _cleanup_ephemeral_tunnel_session(started=ephemeral_tunnel_started, db_path=db)
 
 
 @meta_app.command("final-publish-preview")
@@ -3881,6 +4583,23 @@ def _resolve_single_publish_image_url(
     return urls[0]
 
 
+def _ensure_ephemeral_tunnel_session(*, from_tunnel: bool, db_path: Path) -> bool:
+    if not from_tunnel:
+        return False
+    try:
+        start_tunnel_session(db_path=db_path)
+        return True
+    except ActiveTunnelSessionError:
+        return False
+
+
+def _cleanup_ephemeral_tunnel_session(*, started: bool, db_path: Path) -> None:
+    if not started:
+        return
+    with suppress(Exception):
+        stop_tunnel_session(db_path=db_path)
+
+
 def _load_config_or_default(config_path: Path) -> PostRelayConfig:
     if config_path.exists():
         return load_config(config_path)
@@ -3948,6 +4667,86 @@ def _resolve_publish_image_urls(
     return image_urls
 
 
+def _load_hosted_health_observations_import(input_file: Path) -> list[dict[str, object]]:
+    try:
+        raw = input_file.read_text(encoding="utf-8")
+    except OSError as error:
+        raise ValueError(f"Health observation import file could not be read: {error}") from error
+    stripped = raw.strip()
+    if not stripped:
+        raise ValueError("Health observation import file is empty.")
+    try:
+        parsed = json.loads(stripped)
+        items = parsed if isinstance(parsed, list) else [parsed]
+    except json.JSONDecodeError:
+        items = []
+        for line_number, line in enumerate(raw.splitlines(), start=1):
+            text = line.strip()
+            if not text:
+                continue
+            try:
+                items.append(json.loads(text))
+            except json.JSONDecodeError as error:
+                raise ValueError(
+                    f"Health observation import line {line_number} is not valid JSON: {error}"
+                ) from error
+    observations: list[dict[str, object]] = []
+    for index, item in enumerate(items, start=1):
+        if not isinstance(item, dict):
+            raise ValueError(f"Health observation #{index} must be a JSON object.")
+        status = str(item.get("status") or "").strip().lower()
+        if status not in {"ok", "fail"}:
+            raise ValueError(f"Health observation #{index} has invalid status {status!r}; expected 'ok' or 'fail'.")
+        detail = str(item.get("detail") or "").strip()
+        if not detail:
+            raise ValueError(f"Health observation #{index} must include a non-empty detail.")
+        try:
+            latency_ms = int(item.get("latency_ms"))
+        except (TypeError, ValueError) as error:
+            raise ValueError(f"Health observation #{index} must include integer latency_ms.") from error
+        checked_at_raw = item.get("checked_at")
+        checked_at = None if checked_at_raw in (None, "") else str(checked_at_raw)
+        observations.append(
+            {
+                "status": status,
+                "detail": detail,
+                "latency_ms": latency_ms,
+                "checked_at": checked_at,
+            }
+        )
+    return observations
+
+
+def _record_hosted_health_observations_import(
+    connection,
+    *,
+    observations: list[dict[str, object]],
+    source_path: str,
+    source_sha256: str,
+) -> None:
+    for observation in observations:
+        record_hosted_service_health_observation(
+            connection,
+            status=observation["status"],
+            detail=observation["detail"],
+            latency_ms=observation["latency_ms"],
+            checked_at=observation["checked_at"],
+        )
+    checked_at_values = sorted(
+        str(observation["checked_at"])
+        for observation in observations
+        if observation.get("checked_at") not in (None, "")
+    )
+    record_hosted_service_health_import(
+        connection,
+        source_path=source_path,
+        source_sha256=source_sha256,
+        imported_count=len(observations),
+        first_checked_at=checked_at_values[0] if checked_at_values else None,
+        last_checked_at=checked_at_values[-1] if checked_at_values else None,
+    )
+
+
 def _split_hashtags(hashtags: Optional[str]) -> Optional[list[str]]:
     if hashtags is None:
         return None
@@ -4007,3 +4806,7 @@ def _build_crop_feedback_edits(
     if not edits:
         raise typer.BadParameter("Provide at least one crop edit: --shift, --center, --tighten, --loosen, or --ratio")
     return edits
+
+
+if __name__ == "__main__":
+    app()
